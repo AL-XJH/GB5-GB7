@@ -1,12 +1,10 @@
-# gb5-gb7 · Geekbench 5 / 6 / 7 服务器一键测试
+# GB5-GB7 · Geekbench 5 / 6 / 7 服务器一键测试
 
-给服务器用的 Geekbench 测试脚本：一条命令跑完 GB5 / GB6 / GB7，自动选源、自动重试、强制校验，跑完直接给分数和在线结果链接。
+一键 Geekbench 测试脚本：一条命令跑完 GB5 / GB6 / GB7，自动选源、自动重试、强制校验，跑完直接给分数和在线结果链接。
 
 ```
 bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/AL-XJH/gb5-gb7/main/gb.sh)
 ```
-
-一条命令，国内国外通用，不用挑线路。
 
 ## 它解决了什么
 
