@@ -1,0 +1,50 @@
+name: update-geekbench
+
+# 每天检查 Geekbench 5/6/7 是否有新版本；有新版本就更新 versions.tsv 并把安装包同步到 Release。
+# 完全跑在 GitHub 的机器上，不依赖任何自有服务器。
+
+on:
+  schedule:
+    - cron: "17 4 * * *"   # UTC 04:17 = 北京时间 12:17
+  workflow_dispatch:        # 支持手动触发
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-geekbench
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 检测最新版本
+        id: check
+        run: bash scripts/update-versions.sh versions.tsv
+
+      - name: 同步安装包到 Release
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/sync-assets.sh versions.tsv
+
+      - name: 提交 versions.tsv
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add versions.tsv
+          git commit -m "chore: 自动更新 Geekbench 版本表 ($(date -u +%F))"
+          git push
+
+      - name: 输出结果
+        run: |
+          echo "### 版本表" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          column -t -s $'\t' versions.tsv >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

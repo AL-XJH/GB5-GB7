@@ -1,0 +1,9 @@
+5	x86_64	Geekbench-5.5.1-Linux.tar.gz	93199992	32037e55c3dc8f360fe16b7fbb188d31387ea75980e48d8cf028330e3239c404
+5	aarch64	Geekbench-5.5.1-LinuxARMPreview.tar.gz	111581640	9eb3ca9ec32abf0ebe1c64002b19108bfea53c411c6b556b0c2689514b8cbd6f
+5	riscv64	Geekbench-5.5.1-LinuxRISCVPreview.tar.gz	90517700	65070301ccedd33bfd4797a19e9d28991fe719cc38570dbc445b8355a5b9bc64
+6	x86_64	Geekbench-6.7.1-Linux.tar.gz	228093838	0ddca977deb6d9db4bd866485f9408e72e2869d0dea0737b18d4bfe472858ace
+6	aarch64	Geekbench-6.7.1-LinuxARMPreview.tar.gz	192088662	6e59acb83e6dea3671e2e295365fc37c40fdd280cdbddd50acf248910e14a0e3
+6	riscv64	Geekbench-6.7.1-LinuxRISCVPreview.tar.gz	224502681	4c1c8d78baaa1eb9eb2dc5ff99e5cdcba12fbde6dfd3fc569d4a2177f4f08809
+7	x86_64	Geekbench-7.1.0-Linux.tar.gz	484515924	411b72a9c851b69e6f91d390649d419e2e625f475e3983880169651ca27a8672
+7	aarch64	Geekbench-7.1.0-LinuxARMPreview.tar.gz	419635785	bb6abc61a68a9b33fecf1f3c0b800050dd76e93666a13eaabfa52cbd26ad3319
+7	riscv64	Geekbench-7.1.0-LinuxRISCVPreview.tar.gz	461236273	4817e35d5e943d8d006fa7c63a69d2aeb9e9eab8d5faa676915f2cbe9ee1ffc3

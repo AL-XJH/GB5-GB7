@@ -184,9 +184,48 @@ _check_arch() {
     esac
 }
 
+##### 动态版本表（运行时从仓库拉 versions.tsv，拉不到就用内置表）#####
+declare -A GB_META=()
+VERSIONS_SRC="内置"
+
+_load_versions() {
+    local u data major arch fname size sha v f nv
+    local -a urls=("https://raw.githubusercontent.com/${REPO}/main/versions.tsv")
+    if [ "$DIRECT_ONLY" = 0 ]; then
+        for u in https://gh-proxy.com https://ghfast.top https://ghproxy.cn; do
+            urls+=("${u}/https://raw.githubusercontent.com/${REPO}/main/versions.tsv")
+        done
+    fi
+    for u in "${urls[@]}"; do
+        data=$(curl -fsSL --max-time 8 --connect-timeout 5 "$u" 2>/dev/null) || continue
+        [ -n "$data" ] || continue
+        printf '%s\n' "$data" | awk -F'\t' 'NF==5 && $1 ~ /^[567]$/ {ok=1} END{exit !ok}' || continue
+        while IFS=$'\t' read -r major arch fname size sha; do
+            [ -n "${major:-}" ] || continue
+            [ -n "${sha:-}" ] || continue
+            GB_META["${major}:${arch}"]="${fname} ${size} ${sha}"
+        done <<< "$data"
+        for v in 5 6 7; do
+            f=${GB_META["${v}:x86_64"]:-}
+            [ -n "$f" ] || continue
+            f=${f%% *}
+            nv=$(printf '%s' "$f" | sed -nE 's/.*Geekbench-([0-9][0-9.]*)-Linux.*/\1/p')
+            [ -n "$nv" ] && printf -v "GB${v}_VER" '%s' "$nv"
+        done
+        VERSIONS_SRC="在线"
+        return 0
+    done
+    return 1
+}
+
 ##### 元数据：文件名 字节数 sha256 #####
 _gb_meta() {
-    case "$1:$ARCH" in
+    local key="$1:$ARCH"
+    if [ -n "${GB_META[$key]:-}" ]; then
+        printf '%s\n' "${GB_META[$key]}"
+        return 0
+    fi
+    case "$key" in
         5:x86_64)  echo "Geekbench-${GB5_VER}-Linux.tar.gz 93199992 32037e55c3dc8f360fe16b7fbb188d31387ea75980e48d8cf028330e3239c404" ;;
         5:aarch64) echo "Geekbench-${GB5_VER}-LinuxARMPreview.tar.gz 111581640 9eb3ca9ec32abf0ebe1c64002b19108bfea53c411c6b556b0c2689514b8cbd6f" ;;
         5:riscv64) echo "Geekbench-${GB5_VER}-LinuxRISCVPreview.tar.gz 90517700 65070301ccedd33bfd4797a19e9d28991fe719cc38570dbc445b8355a5b9bc64" ;;
@@ -677,6 +716,8 @@ _cleanup() {
 _main() {
     _parse_args "$@"
 
+    _have curl && _load_versions
+
     if [ -n "$SCORE_URL" ]; then
         mkdir -p "$WORK_DIR" || exit 1
         clear 2>/dev/null || true
@@ -704,7 +745,7 @@ _main() {
     _pick_versions
     _validate_versions
 
-    _blue "版本：$(printf '%s' "$SELECTED_VERS" | tr ' ' ',' | sed 's/,$//')"
+    _blue "版本：$(printf '%s' "$SELECTED_VERS" | tr ' ' ',' | sed 's/,$//')    版本表：${VERSIONS_SRC}"
     if [ "$DIRECT_ONLY" = 1 ]; then
         _blue "下载源：仅直连（官方 CDN / GitHub）"
     else
