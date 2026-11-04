@@ -6,13 +6,13 @@
 #    bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/AL-XJH/gb5-gb7/main/gb.sh)
 #
 #  设计要点：
-#    · 不区分国内外：启动时对所有下载源并发测速，按实测速度排序，快的先用，失败自动降级
+#    · 不区分国内外：两级测速（并发探活 + 3MB 持续抽样），按持续速度排序，快的先用，失败自动降级
 #    · 下载源 = 官方 CDN + GitHub Release + 多个公开 GitHub 加速站
 #    · 断点续传 + 卡顿检测（30 秒低于 50KB/s 立即换源）
 #    · 下载后强制校验字节数与 SHA-256，不一致立刻删掉换源重下
 #
 
-SCRIPT_VERSION="v1.1.1"
+SCRIPT_VERSION="v1.1.2"
 BUILD_DATE="2026-11-04"
 
 REPO="AL-XJH/gb5-gb7"
@@ -252,10 +252,11 @@ _pool() {
     printf '%s\n%s\n' "$rel" "$CDN/$f"
 }
 
-##### 单源测速（输出字节/秒，失败为 0）#####
+##### 单源测速：抽一小段算持续速度（输出字节/秒，失败为 0）#####
 _probe() {
-    local url=$1 out code size time
-    out=$(curl -sL --max-time 8 --connect-timeout 4 -r 0-131071 --max-filesize 2097152 \
+    local url=$1 maxb=${2:-196607} maxt=${3:-5} out code size time
+    out=$(curl -sL --max-time "$maxt" --connect-timeout 4 \
+               -r "0-${maxb}" --max-filesize $(( maxb * 2 )) \
                -o /dev/null -w '%{http_code} %{size_download} %{time_total}' "$url" 2>/dev/null)
     code=${out%% *}
     size=$(printf '%s' "$out" | awk '{print $2+0}')
@@ -265,7 +266,8 @@ _probe() {
     awk -v s="$size" -v t="$time" 'BEGIN{ if (t <= 0) t = 1; printf "%d\n", s/t }'
 }
 
-##### 并发测速并排序（结果缓存，重跑不再测）#####
+##### 两级测速排序：先并发探活，再对前几名顺序抽 3MB 看持续速度 #####
+# 输出：<字节/秒>|<URL>，按速度从快到慢
 _rank_sources() {
     local fname=$1 cache="$WORK_DIR/.src-order.${fname}"
     if [ -s "$cache" ]; then cat "$cache"; return 0; fi
@@ -275,25 +277,53 @@ _rank_sources() {
     while IFS= read -r u; do [ -n "$u" ] && pool+=("$u"); done < <(_pool "$fname")
     [ ${#pool[@]} -eq 0 ] && return 1
 
+    # 第一轮：并发 192KB 探活，把挂掉 / 超时 / 403 的先剔掉
     local tmpd="$WORK_DIR/.probe.$$"
     mkdir -p "$tmpd" || return 1
     local i=0
     for u in "${pool[@]}"; do
         i=$((i + 1))
-        ( _probe "$u" > "$tmpd/$i" 2>/dev/null ) &
+        ( _probe "$u" 196607 5 > "$tmpd/$i" 2>/dev/null ) &
     done
     wait
 
-    local -a scored=()
+    local -a stage1=()
     i=0
     for u in "${pool[@]}"; do
         i=$((i + 1))
         local sp=0
         [ -s "$tmpd/$i" ] && sp=$(awk 'NR==1{print $1+0}' "$tmpd/$i")
-        scored+=("$(printf '%08d' "${sp:-0}")|$u")
+        stage1+=("$(printf '%09d' "$sp")|$u")
     done
-    printf '%s\n' "${scored[@]}" | sort -r | cut -d'|' -f2- > "$cache"
     rm -rf "$tmpd"
+
+    # 第二轮：对前 4 名顺序抽 3MB（并发会互相抢带宽，测出来不准）
+    local -a ranked=()
+    local line sp1 url sp2 n=0
+    while IFS= read -r line; do
+        sp1=${line%%|*}
+        url=${line#*|}
+        [ $((10#$sp1)) -gt 0 ] || continue
+        n=$((n + 1))
+        if [ "$n" -le 4 ]; then
+            sp2=$(_probe "$url" 3145727 8)
+            ranked+=("$(printf '%012d' "${sp2:-0}")|${sp1}|$url")
+        else
+            # 没进第二轮的，按第一轮成绩折算，排在后面
+            ranked+=("$(printf '%012d' "$(( 10#$sp1 / 4 ))")|${sp1}|$url")
+        fi
+    done < <(printf '%s\n' "${stage1[@]}" | sort -r)
+
+    if [ ${#ranked[@]} -eq 0 ]; then
+        printf '%s\n' "${pool[@]}" | while IFS= read -r u; do printf '0|%s\n' "$u"; done > "$cache"
+        cat "$cache"
+        return 0
+    fi
+
+    printf '%s\n' "${ranked[@]}" | sort -r | while IFS='|' read -r key sp1 url; do
+        printf '%d|%s\n' "$((10#$key))" "$url"
+    done > "$cache"
+
     cat "$cache"
 }
 
@@ -333,19 +363,24 @@ _curl_dl() {
 ##### 多源下载（按测速顺序降级）#####
 _download() {
     local fname=$1 fsize=$2 fsha=$3 dest=$4
-    local -a urls=()
-    local u
-    while IFS= read -r u; do [ -n "$u" ] && urls+=("$u"); done < <(_rank_sources "$fname")
-    local total=${#urls[@]} i=1 rc last_rc=0
+    local -a urls=() sps=()
+    local u sp
+    while IFS='|' read -r sp u; do
+        [ -n "$u" ] && { urls+=("$u"); sps+=("${sp:-0}"); }
+    done < <(_rank_sources "$fname")
+    local total=${#urls[@]} i=1 rc last_rc=0 idx=0
 
     [ "$total" -eq 0 ] && { _red "  没有可用下载源"; return 1; }
 
-    _gray "  按实测速度排序，共 ${total} 个源"
+    _gray "  两级测速完成，按持续速度排序，共 ${total} 个源"
+    idx=0
     for u in "${urls[@]}"; do
-        local host label
+        local host label note=""
         host=$(printf '%s' "$u" | awk -F/ '{print $3}')
         if [ "$host" = "cdn.geekbench.com" ]; then label="官方 CDN"; else label="$host"; fi
-        _blue "  源 ${i}/${total}：${label}"
+        [ "${sps[idx]:-0}" -gt 0 ] && note="（抽样 $(_hr "${sps[idx]}")/s）"
+        idx=$((idx + 1))
+        _blue "  源 ${i}/${total}：${label}${note}"
         [ -s "$dest" ] && _gray "    续传已有分片 $(_hr "$(stat -c%s "$dest")") / $(_hr "$fsize")"
         _gray "    目标 $(_hr "$fsize")"
 
