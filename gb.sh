@@ -12,7 +12,7 @@
 #    · 下载后强制校验字节数与 SHA-256，不一致立刻删掉换源重下
 #
 
-SCRIPT_VERSION="v1.1.3"
+SCRIPT_VERSION="v1.1.4"
 BUILD_DATE="2026-11-04"
 
 REPO="AL-XJH/GB5-GB7"
@@ -36,6 +36,7 @@ GB7_VER="7.1.0"
 # ---- 运行期变量 ----
 WORK_DIR="$PWD/.gb-bench-cache"
 KEEP_FILES=0
+KEEP_DIR=0
 ASSUME_YES=0
 SKIP_SWAP=0
 DIRECT_ONLY=0
@@ -613,6 +614,33 @@ _fetch_online_scores() {
     return 1
 }
 
+##### 失败原因提示 #####
+_show_fail_hint() {
+    local log=$1 ver=${2:-5} rc=${3:-0}
+    local oom=""
+    if command -v dmesg >/dev/null 2>&1; then
+        oom=$(dmesg 2>/dev/null | tail -40 | grep -iE 'killed process|out of memory' | tail -1)
+    fi
+    if [ -n "$oom" ]; then
+        _red "  内核日志显示内存不足：${oom}"
+        _gray "  建议：加 Swap（去掉 -s 让脚本自动加）或换更大内存的机器"
+    fi
+    if [ "$rc" -gt 128 ]; then
+        local sig=$((rc - 128))
+        case "$sig" in
+            9)  _red "  退出码 ${rc}：进程被 SIGKILL 杀掉，基本可以确定是内存不足（OOM）" ;;
+            11) _red "  退出码 ${rc}：段错误（SIGSEGV）" ;;
+            15) _red "  退出码 ${rc}：被 SIGTERM 终止" ;;
+            *)  _red "  退出码 ${rc}：被信号 ${sig} 终止" ;;
+        esac
+    fi
+    local mem avail
+    mem=$(free -m 2>/dev/null | awk '/^Mem:/{print $2}')
+    avail=$(free -m 2>/dev/null | awk '/^Mem:/{print $7}')
+    [ -n "$mem" ] && _gray "  当前内存 ${mem}MiB，可用 ${avail}MiB（GB${ver} 建议 ≥ $(_mem_need "$ver")MiB）"
+    _gray "  完整日志：${log}（已保留，排查完 rm -rf \"${WORK_DIR}\" 清掉即可）"
+}
+
 ##### 单版本 #####
 _do_one() {
     local ver=$1
@@ -651,10 +679,22 @@ _do_one() {
     echo
     local t0 t1 dur
     t0=$(date +%s)
-    if ! _run_bench "$WORK_DIR/$folder" "$launcher" "$WORK_DIR/result-gb${ver}.txt"; then
-        _red "  测试异常退出，完整输出见 $WORK_DIR/result-gb${ver}.txt"
-        [ "$KEEP_FILES" = 0 ] && rm -rf "${WORK_DIR:?}/$folder"
-        return 1
+    local bench_rc
+    _run_bench "$WORK_DIR/$folder" "$launcher" "$WORK_DIR/result-gb${ver}.txt"
+    bench_rc=$?
+    if [ "$bench_rc" -ne 0 ]; then
+        _red "  测试进程异常退出（退出码 ${bench_rc}）"
+        echo "  ── 输出末尾 ──────────────────────────────────"
+        tail -12 "$WORK_DIR/result-gb${ver}.txt" 2>/dev/null | sed 's/^/    /'
+        echo "  ─────────────────────────────────────────────"
+        if grep -qE 'browser\.geekbench\.com/v[0-9]+/cpu/[0-9]+' "$WORK_DIR/result-gb${ver}.txt"; then
+            _yellow "  但结果已上传成功，继续取分数"
+        else
+            KEEP_DIR=1
+            _red "  没有拿到结果链接，按失败处理"
+            _show_fail_hint "$WORK_DIR/result-gb${ver}.txt" "$ver" "$bench_rc"
+            return 1
+        fi
     fi
     t1=$(date +%s); dur=$((t1 - t0))
 
@@ -707,7 +747,7 @@ _cleanup() {
         rm -f "$WORK_DIR/swapfile"
     fi
     [ -n "${LC_ALL:-}" ] && unset LC_ALL
-    if [ "$KEEP_FILES" = 0 ] && [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+    if [ "$KEEP_FILES" = 0 ] && [ "$KEEP_DIR" = 0 ] && [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
         rm -rf "${WORK_DIR:?}"
     fi
 }
@@ -768,9 +808,11 @@ _main() {
     echo
     _blue "════════════════════ 汇总 ════════════════════"
     [ -s "$SUMMARY_FILE" ] && cat "$SUMMARY_FILE"
-    [ -n "$RUN_FAIL" ] && _red "  失败版本：$(printf '%s' "$RUN_FAIL" | tr ' ' ',')"
+    [ -n "$RUN_FAIL" ] && _red "  失败版本：$(printf '%s' "$RUN_FAIL" | sed 's/^ *//; s/ *$//; s/ /,/g')"
     if [ "$KEEP_FILES" = 1 ] && [ -d "$WORK_DIR" ]; then
         _gray "  已保留临时文件：$WORK_DIR"
+    elif [ "$KEEP_DIR" = 1 ] && [ -d "$WORK_DIR" ]; then
+        _gray "  测试失败，现场已保留：$WORK_DIR（含 result-gb*.txt）"
     else
         _gray "  已清理临时文件，本机无残留"
     fi
