@@ -12,7 +12,7 @@
 #    · 下载后强制校验字节数与 SHA-256，不一致立刻删掉换源重下
 #
 
-SCRIPT_VERSION="v1.1.2"
+SCRIPT_VERSION="v1.1.3"
 BUILD_DATE="2026-11-04"
 
 REPO="AL-XJH/gb5-gb7"
@@ -40,6 +40,7 @@ ASSUME_YES=0
 SKIP_SWAP=0
 DIRECT_ONLY=0
 SELECTED_VERS=""
+SCORE_URL=""
 SWAP_ADDED=""
 ARCH=""
 SUDO=""
@@ -75,6 +76,7 @@ _usage() {
   -v, --version LIST   要测的版本：5 / 6 / 7 / all，可逗号组合（如 5,7）
                        不指定时交互选择；非交互环境默认 6
   -d, --direct         只用官方 CDN / GitHub 直连，不走加速站
+  -S, --score URL      只读取某个在线结果页的分数（不跑测试）
   -s, --skip-swap      跳过内存 / Swap 检测
   -k, --keep           保留安装包与解压目录（默认测完全部删除）
   -y, --yes            全部自动确认（非交互）
@@ -97,6 +99,7 @@ _parse_args() {
         case "$1" in
             -v|--version)   SELECTED_VERS="${2:-}"; shift 2 ;;
             -d|--direct)    DIRECT_ONLY=1; shift ;;
+            -S|--score)     SCORE_URL="${2:-}"; shift 2 ;;
             -s|--skip-swap) SKIP_SWAP=1; shift ;;
             -k|--keep)      KEEP_FILES=1; shift ;;
             -y|--yes)       ASSUME_YES=1; shift ;;
@@ -266,7 +269,7 @@ _probe() {
     awk -v s="$size" -v t="$time" 'BEGIN{ if (t <= 0) t = 1; printf "%d\n", s/t }'
 }
 
-##### 两级测速排序：先并发探活，再对前几名顺序抽 3MB 看持续速度 #####
+##### 两级测速：并发探活 + 前几名顺序抽 8 秒 / 24MB 看持续速度 #####
 # 输出：<字节/秒>|<URL>，按速度从快到慢
 _rank_sources() {
     local fname=$1 cache="$WORK_DIR/.src-order.${fname}"
@@ -297,16 +300,19 @@ _rank_sources() {
     done
     rm -rf "$tmpd"
 
-    # 第二轮：对前 4 名顺序抽 3MB（并发会互相抢带宽，测出来不准）
-    local -a ranked=()
+    # 第二轮：对前 3 名顺序抽 16MB / 6 秒（并发会互相抢带宽，测出来不准）
+    local -a ranked=() dead=()
     local line sp1 url sp2 n=0
     while IFS= read -r line; do
         sp1=${line%%|*}
         url=${line#*|}
-        [ $((10#$sp1)) -gt 0 ] || continue
+        if [ "$((10#$sp1))" -le 0 ]; then
+            dead+=("0|$url")   # 探活失败的排到最后，仍然保留一次机会
+            continue
+        fi
         n=$((n + 1))
-        if [ "$n" -le 4 ]; then
-            sp2=$(_probe "$url" 3145727 8)
+        if [ "$n" -le 3 ]; then
+            sp2=$(_probe "$url" 16777215 6)
             ranked+=("$(printf '%012d' "${sp2:-0}")|${sp1}|$url")
         else
             # 没进第二轮的，按第一轮成绩折算，排在后面
@@ -323,6 +329,7 @@ _rank_sources() {
     printf '%s\n' "${ranked[@]}" | sort -r | while IFS='|' read -r key sp1 url; do
         printf '%d|%s\n' "$((10#$key))" "$url"
     done > "$cache"
+    [ ${#dead[@]} -gt 0 ] && printf '%s\n' "${dead[@]}" >> "$cache"
 
     cat "$cache"
 }
@@ -352,15 +359,15 @@ _verify_pkg() {
 
 ##### 单源下载 #####
 _curl_dl() {
-    local url=$1 dest=$2
+    local url=$1 dest=$2 limit=${3:-51200}
     local -a opts=(-f -L --connect-timeout 10 --max-time 7200
-                   --speed-limit 51200 --speed-time 30
+                   --speed-limit "$limit" --speed-time 20
                    --continue-at - -o "$dest")
     if [ -t 2 ]; then opts+=(--progress-bar); else opts+=(-sS); fi
     curl "${opts[@]}" "$url"
 }
 
-##### 多源下载（按测速顺序降级）#####
+##### 多源下载（先摊开测速结果，再按速度降级）#####
 _download() {
     local fname=$1 fsize=$2 fsha=$3 dest=$4
     local -a urls=() sps=()
@@ -368,44 +375,72 @@ _download() {
     while IFS='|' read -r sp u; do
         [ -n "$u" ] && { urls+=("$u"); sps+=("${sp:-0}"); }
     done < <(_rank_sources "$fname")
-    local total=${#urls[@]} i=1 rc last_rc=0 idx=0
+    local total=${#urls[@]} i=1 rc last_rc=0 idx=0 floor=204800
 
     [ "$total" -eq 0 ] && { _red "  没有可用下载源"; return 1; }
 
-    _gray "  两级测速完成，按持续速度排序，共 ${total} 个源"
+    _blue "  测速结果（各源 6 秒持续抽样）："
+    idx=0
+    while [ "$idx" -lt "$total" ]; do
+        local h nm
+        h=$(printf '%s' "${urls[idx]}" | awk -F/ '{print $3}')
+        if [ "$h" = "cdn.geekbench.com" ]; then nm="官方 CDN"; else nm="$h"; fi
+        if [ "${sps[idx]:-0}" -gt 0 ]; then
+            printf '    %-2d %-24s %s\n' "$((idx + 1))" "$nm" "$(_hr "${sps[idx]}")/s"
+        else
+            printf '    %-2d %-24s %s\n' "$((idx + 1))" "$nm" "不通"
+        fi
+        idx=$((idx + 1))
+    done
+    echo
+
     idx=0
     for u in "${urls[@]}"; do
-        local host label note=""
+        local host label lim spd
         host=$(printf '%s' "$u" | awk -F/ '{print $3}')
         if [ "$host" = "cdn.geekbench.com" ]; then label="官方 CDN"; else label="$host"; fi
-        [ "${sps[idx]:-0}" -gt 0 ] && note="（抽样 $(_hr "${sps[idx]}")/s）"
+        spd=${sps[idx]:-0}
+        lim=$floor
         idx=$((idx + 1))
-        _blue "  源 ${i}/${total}：${label}${note}"
+
+        _blue "  源 ${i}/${total}：${label}"
         [ -s "$dest" ] && _gray "    续传已有分片 $(_hr "$(stat -c%s "$dest")") / $(_hr "$fsize")"
-        _gray "    目标 $(_hr "$fsize")"
+        _gray "    目标 $(_hr "$fsize")，低于 $(_hr "$lim")/s 持续 20 秒即换源"
 
         rc=0
         local attempt
         for attempt in 1 2; do
-            _curl_dl "$u" "$dest"; rc=$?
+            _curl_dl "$u" "$dest" "$lim"; rc=$?
             [ $rc -eq 0 ] && break
             case $rc in
                 22) _red "    该源无此文件或拒绝访问（HTTP 错误），换源"; break ;;
                 33) _gray "    该源不支持续传，从头下载"; rm -f "$dest" ;;
                 6|7) _red "    域名解析 / 连接失败，换源"; break ;;
                 18) _yellow "    传输中断（分片保留），重试 ${attempt}/2"; sleep 2 ;;
-                28) _yellow "    超时或速度过低（分片保留），重试 ${attempt}/2"; sleep 2 ;;
+                28) _yellow "    速度掉到 $(_hr "$lim")/s 以下，换源（分片保留）"; break ;;
                 *)  _yellow "    curl 退出码 $rc，重试 ${attempt}/2"; sleep 2 ;;
             esac
         done
 
-        if [ $rc -eq 0 ] && _verify_pkg "$dest" "$fsize" "$fsha" 1; then
-            _green "  ✓ 下载完成，大小与 SHA-256 校验通过"
-            return 0
+        if [ $rc -eq 0 ]; then
+            if _verify_pkg "$dest" "$fsize" "$fsha" 1; then
+                _green "  ✓ 下载完成，大小与 SHA-256 校验通过"
+                return 0
+            fi
+            _red "    校验不通过，删掉重下"
+            rm -f "$dest"
+        else
+            _red "    源 ${i}/${total} 失败（退出码 ${rc}）"
+            if [ $rc -eq 22 ]; then
+                rm -f "$dest"
+            elif [ -s "$dest" ]; then
+                _gray "    已保留分片 $(_hr "$(stat -c%s "$dest")")，下一个源接着续传"
+            fi
         fi
         last_rc=$rc
-        [ $rc -ne 0 ] && _red "    源 ${i}/${total} 失败（退出码 ${rc}）"
-        rm -f "$dest"
+        # 全都慢的时候逐步放宽下限，避免把所有源都判死后一个都下不完
+        floor=$(( floor / 2 ))
+        [ "$floor" -lt 51200 ] && floor=51200
         i=$((i + 1))
     done
 
@@ -503,12 +538,16 @@ _parse_cpu_name() {
 
 ##### 终端没给分数时（GB5/GB6 只输出链接），去在线页面取 #####
 _fetch_scores_via_reader() {
-    local url=$1 txt
-    txt=$(curl -s --max-time 30 --connect-timeout 8 "https://r.jina.ai/${url}" 2>/dev/null)
+    local url=$1 txt attempt
+    for attempt in 1 2; do
+        txt=$(curl -s --max-time 60 --connect-timeout 10 "https://r.jina.ai/${url}" 2>/dev/null)
+        [ -n "$txt" ] && break
+        sleep 2
+    done
     [ -n "$txt" ] || return 1
     printf '%s\n' "$txt" | awk -F'|' '
-        /Single-Core Score/ { s=$3; gsub(/[^0-9]/, "", s) }
-        /Multi-Core Score/  { m=$3; gsub(/[^0-9]/, "", m) }
+        /^\| *Single-Core Score/ { s=$3; gsub(/[^0-9]/, "", s) }
+        /^\| *Multi-Core Score/  { m=$3; gsub(/[^0-9]/, "", m) }
         END { if (s != "" && m != "") print s " " m }
     '
 }
@@ -637,6 +676,25 @@ _cleanup() {
 ##### 主流程 #####
 _main() {
     _parse_args "$@"
+
+    if [ -n "$SCORE_URL" ]; then
+        mkdir -p "$WORK_DIR" || exit 1
+        clear 2>/dev/null || true
+        _banner
+        _blue "读取在线分数：$SCORE_URL"
+        local sc ver
+        sc=$(_fetch_online_scores "$SCORE_URL")
+        ver=$(printf '%s' "$SCORE_URL" | sed -n 's#.*/v\([0-9]\+\)/cpu/.*#\1#p')
+        if [ -n "$sc" ]; then
+            printf '\n  Geekbench %s   单核 %s   多核 %s\n\n' "${ver:-?}" "${sc%% *}" "${sc##* }"
+            exit 0
+        fi
+        _red "  取不到：本机访问 Geekbench Browser 被拦，文本镜像也不通"
+        _gray "  换个网络（手机热点 / 其它机器）再执行这条命令即可："
+        _gray "    bash gb.sh --score ${SCORE_URL}"
+        exit 1
+    fi
+
     clear 2>/dev/null || true
     _banner
 
