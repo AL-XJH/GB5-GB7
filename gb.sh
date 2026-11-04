@@ -3,7 +3,7 @@
 #  gb.sh  —  Geekbench 5 / 6 / 7 服务器一键测试脚本
 #
 #  用法（一条命令，国内国外通用）：
-#    bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/AL-XJH/gb5-gb7/main/gb.sh)
+#    bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/AL-XJH/GB5-GB7/main/gb.sh)
 #
 #  设计要点：
 #    · 不区分国内外：两级测速（并发探活 + 3MB 持续抽样），按持续速度排序，快的先用，失败自动降级
@@ -15,7 +15,7 @@
 SCRIPT_VERSION="v1.1.3"
 BUILD_DATE="2026-11-04"
 
-REPO="AL-XJH/gb5-gb7"
+REPO="AL-XJH/GB5-GB7"
 RELEASE_TAG="v1"
 CDN="https://cdn.geekbench.com"
 

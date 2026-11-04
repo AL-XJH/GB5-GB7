@@ -3,7 +3,7 @@
 一键 Geekbench 测试脚本：一条命令跑完 GB5 / GB6 / GB7，自动选源、自动重试、强制校验，跑完直接给分数和在线结果链接。
 
 ```
-bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/AL-XJH/gb5-gb7/main/gb.sh)
+bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/AL-XJH/GB5-GB7/main/gb.sh)
 ```
 
 ## 它解决了什么
