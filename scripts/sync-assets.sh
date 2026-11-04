@@ -35,8 +35,18 @@ while IFS=$'\t' read -r major arch fname size sha; do
         continue
     fi
     log "上传 ${fname}（$((size/1024/1024))MB）"
-    if ! curl -fsSL --max-time 1800 -o "$TMP/$fname" "$CDN/$fname"; then
-        log "  下载失败，跳过"
+    # 断点续传 + 卡顿检测：连续 30 秒低于 50KB/s 就断开重试，最多 6 轮
+    ok=0
+    for try in 1 2 3 4 5 6; do
+        have=$(stat -c%s "$TMP/$fname" 2>/dev/null || echo 0)
+        log "  第 ${try} 轮，已有 $((have/1024/1024))MB"
+        if curl -fsSL -C - --connect-timeout 10 --max-time 1800 \
+                --speed-limit 51200 --speed-time 30 \
+                -o "$TMP/$fname" "$CDN/$fname"; then ok=1; break; fi
+        sleep 5
+    done
+    if [ "$ok" != 1 ]; then
+        log "  下载失败（已试 ${try} 轮），跳过"
         continue
     fi
     got=$(sha256sum "$TMP/$fname" | awk '{print $1}')
