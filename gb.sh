@@ -12,7 +12,7 @@
 #    · 下载后强制校验字节数与 SHA-256，不一致立刻删掉换源重下
 #
 
-SCRIPT_VERSION="v1.1.4"
+SCRIPT_VERSION="v1.1.5"
 BUILD_DATE="2026-11-04"
 
 REPO="AL-XJH/GB5-GB7"
@@ -503,9 +503,9 @@ _check_disk() {
 
 ##### Swap #####
 _add_swap() {
-    local need_mb=$1 mem_mb=$2 swap_mb=$3
-    local add=$((need_mb - mem_mb - swap_mb))
-    [ "$add" -lt 128 ] && add=128
+    local need_mb=$1 avail_mb=$2 swap_mb=$3
+    local add=$((need_mb - avail_mb - swap_mb + 256))
+    [ "$add" -lt 256 ] && add=256
     local file="$WORK_DIR/swapfile"
     rm -f "$file"
     _yellow "  正在添加 ${add}MiB Swap（测试结束自动移除）…"
@@ -520,27 +520,30 @@ _add_swap() {
 
 _check_swap() {
     [ "$SKIP_SWAP" = 1 ] && { _gray "  已跳过内存检测（-s）"; return 0; }
-    local need_mb mem_mb swap_mb total
+    local need_mb mem_mb avail_mb swap_mb total
     need_mb=$(_mem_need "$1")
     mem_mb=$(free -m | awk '/^Mem:/{print $2}')
-    swap_mb=$(free -m | awk '/^Swap:/{print $2}')
-    total=$((mem_mb + swap_mb))
-    _gray "  内存 ${mem_mb}MiB + Swap ${swap_mb}MiB（建议 ≥ ${need_mb}MiB）"
-    [ "$total" -ge "$need_mb" ] && return 0
+    avail_mb=$(free -m | awk '/^Mem:/{print $7}')
+    swap_mb=$(free -m | awk '/^Swap:/{print $4}')
+    [ -z "$avail_mb" ] && avail_mb=$(( mem_mb / 2 ))
+    [ -z "$swap_mb" ] && swap_mb=0
+    total=$((avail_mb + swap_mb))
+    _gray "  总内存 ${mem_mb}MiB，当前可用 ${avail_mb}MiB + 空闲 Swap ${swap_mb}MiB（GB${1} 建议 ≥ ${need_mb}MiB）"
+    if [ "$total" -ge "$need_mb" ]; then return 0; fi
 
     if [ "$ASSUME_YES" = 1 ] || ! _is_tty; then
-        _add_swap "$need_mb" "$mem_mb" "$swap_mb" && _green "  ✓ 已临时增加 Swap" \
+        _add_swap "$need_mb" "$avail_mb" "$swap_mb" && _green "  ✓ 已临时增加 Swap" \
             || _yellow "  ! Swap 添加失败，继续测试（可能 OOM 或分数偏低）"
         return 0
     fi
 
-    echo "  内存偏小，可能 OOM 或分数偏低。"
+    echo "  可用内存 ${avail_mb}MiB（GB${1} 建议 ≥ ${need_mb}MiB），可能 OOM 或分数偏低。"
     echo "    1) 自动添加临时 Swap（测完移除，推荐）"
     echo "    2) 直接测，不管"
     local choice
     _read choice "  请选择 [默认 1]: " "1"
     [ "$choice" = "2" ] && return 0
-    _add_swap "$need_mb" "$mem_mb" "$swap_mb" && _green "  ✓ 已临时增加 Swap" || _yellow "  ! Swap 添加失败"
+    _add_swap "$need_mb" "$avail_mb" "$swap_mb" && _green "  ✓ 已临时增加 Swap" || _yellow "  ! Swap 添加失败"
     return 0
 }
 
@@ -625,7 +628,9 @@ _show_fail_hint() {
         _red "  内核日志显示内存不足：${oom}"
         _gray "  建议：加 Swap（去掉 -s 让脚本自动加）或换更大内存的机器"
     fi
-    if [ "$rc" -gt 128 ]; then
+    if [ "$rc" -eq 255 ]; then
+        _red "  退出码 255：子进程被杀或启动失败（配合上面内核日志看，通常是 OOM）"
+    elif [ "$rc" -gt 128 ] && [ "$rc" -lt 160 ]; then
         local sig=$((rc - 128))
         case "$sig" in
             9)  _red "  退出码 ${rc}：进程被 SIGKILL 杀掉，基本可以确定是内存不足（OOM）" ;;
@@ -637,7 +642,7 @@ _show_fail_hint() {
     local mem avail
     mem=$(free -m 2>/dev/null | awk '/^Mem:/{print $2}')
     avail=$(free -m 2>/dev/null | awk '/^Mem:/{print $7}')
-    [ -n "$mem" ] && _gray "  当前内存 ${mem}MiB，可用 ${avail}MiB（GB${ver} 建议 ≥ $(_mem_need "$ver")MiB）"
+    [ -n "$mem" ] && _gray "  总内存 ${mem}MiB，当前可用 ${avail}MiB（GB${ver} 建议 ≥ $(_mem_need "$ver")MiB 可用）"
     _gray "  完整日志：${log}（已保留，排查完 rm -rf \"${WORK_DIR}\" 清掉即可）"
 }
 
