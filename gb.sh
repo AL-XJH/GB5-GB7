@@ -2,23 +2,31 @@
 #
 #  gb.sh  —  Geekbench 5 / 6 / 7 服务器一键测试脚本
 #
-#  直连：      bash <(curl -sL https://raw.githubusercontent.com/AL-XJH/gb5-gb7/main/gb.sh)
-#  国内加速：  bash <(curl -sL https://example.invalid/https://raw.githubusercontent.com/AL-XJH/gb5-gb7/main/gb.sh)
+#  用法（一条命令，国内国外通用）：
+#    bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/AL-XJH/gb5-gb7/main/gb.sh)
 #
 #  设计要点：
-#    · 自动判断所在地区：国外优先 GitHub / 官方 CDN 直连，国内优先 example.invalid 加速
-#    · 每个安装包多源自动降级 + 断点续传 + 卡顿检测（30 秒低于 50KB/s 立即换源）
-#    · 下载后强制校验文件大小与 SHA-256，不一致立刻换源重下
-#    · 安装包缓存在本地，重跑不用重新下载
+#    · 不区分国内外：启动时对所有下载源并发测速，按实测速度排序，快的先用，失败自动降级
+#    · 下载源 = 官方 CDN + GitHub Release + 多个公开 GitHub 加速站
+#    · 断点续传 + 卡顿检测（30 秒低于 50KB/s 立即换源）
+#    · 下载后强制校验字节数与 SHA-256，不一致立刻删掉换源重下
 #
 
-SCRIPT_VERSION="v1.0.0"
+SCRIPT_VERSION="v1.1.1"
 BUILD_DATE="2026-11-04"
 
 REPO="AL-XJH/gb5-gb7"
 RELEASE_TAG="v1"
-PROXY="${GB_PROXY:-https://example.invalid}"
 CDN="https://cdn.geekbench.com"
+
+# 公开 GitHub 加速站：运行时逐个测速，快的排前面，挂的自动排到最后
+ACCELERATORS="
+https://gh-proxy.com
+https://gh-proxy.org
+https://ghfast.top
+https://ghproxy.cn
+https://ghproxy.net
+"
 
 # ---- 版本号（升级版本时：这里 + _gb_meta 里的大小/SHA-256 一起改）----
 GB5_VER="5.5.1"
@@ -28,14 +36,11 @@ GB7_VER="7.1.0"
 # ---- 运行期变量 ----
 WORK_DIR="$PWD/.gb-bench-cache"
 KEEP_FILES=0
-CLEAN_CACHE=0
 ASSUME_YES=0
 SKIP_SWAP=0
-FORCED_MODE=""
+DIRECT_ONLY=0
 SELECTED_VERS=""
 SWAP_ADDED=""
-REGION=""
-REGION_SRC=""
 ARCH=""
 SUDO=""
 USE_COLOR=0
@@ -55,10 +60,10 @@ _gray()   { _c "0;90" "$1"; }
 ##### 横幅 #####
 _banner() {
     echo
-    _blue "╔═══════════════════════════════════════════════════════════╗"
-    _blue "║       Geekbench 5 / 6 / 7  服务器一键测试  ${SCRIPT_VERSION}      ║"
-    _blue "╚═══════════════════════════════════════════════════════════╝"
-    _gray "   GB5 ${GB5_VER}     GB6 ${GB6_VER}     GB7 ${GB7_VER}       ${BUILD_DATE}"
+    _blue "═════════════════════════════════════════════════════"
+    _blue "   Geekbench 5 / 6 / 7  服务器一键测试   ${SCRIPT_VERSION}"
+    _blue "═════════════════════════════════════════════════════"
+    _gray "   GB5 ${GB5_VER}     GB6 ${GB6_VER}     GB7 ${GB7_VER}     ${BUILD_DATE}"
     echo
 }
 
@@ -69,11 +74,9 @@ _usage() {
 
   -v, --version LIST   要测的版本：5 / 6 / 7 / all，可逗号组合（如 5,7）
                        不指定时交互选择；非交互环境默认 6
-  -d, --direct         强制直连（GitHub / 官方 CDN），不走加速
-  -p, --proxy          强制走加速（${PROXY}）
+  -d, --direct         只用官方 CDN / GitHub 直连，不走加速站
   -s, --skip-swap      跳过内存 / Swap 检测
-  -k, --keep           保留解压目录（默认测完删除，安装包始终缓存）
-  -c, --clean          测试前清空安装包缓存
+  -k, --keep           保留安装包与解压目录（默认测完全部删除）
   -y, --yes            全部自动确认（非交互）
   -h, --help           显示本帮助
 
@@ -81,9 +84,10 @@ _usage() {
   bash gb.sh                 交互选择版本
   bash gb.sh -v 7            只测 GB7
   bash gb.sh -v all -y       5/6/7 全测，全自动
-  GB_REGION=CN bash gb.sh    强制按国内线路取源（调试用）
+  bash gb.sh -v 6 -d         只走直连，不用加速站
 
-安装包缓存: ${WORK_DIR}
+下载源: 官方 CDN + GitHub Release + 公开加速站（启动时并发测速，自动排序）
+默认跑完清理干净，本机不留任何文件（-k 可保留）
 EOF
 }
 
@@ -92,11 +96,9 @@ _parse_args() {
     while [ $# -gt 0 ]; do
         case "$1" in
             -v|--version)   SELECTED_VERS="${2:-}"; shift 2 ;;
-            -d|--direct)    FORCED_MODE="direct"; shift ;;
-            -p|--proxy)     FORCED_MODE="proxy"; shift ;;
+            -d|--direct)    DIRECT_ONLY=1; shift ;;
             -s|--skip-swap) SKIP_SWAP=1; shift ;;
             -k|--keep)      KEEP_FILES=1; shift ;;
-            -c|--clean)     CLEAN_CACHE=1; shift ;;
             -y|--yes)       ASSUME_YES=1; shift ;;
             -h|--help)      _usage; exit 0 ;;
             *) _red "未知参数：$1"; echo; _usage; exit 1 ;;
@@ -132,14 +134,14 @@ _pick_versions() {
         return 0
     fi
 
-    clear
+    clear 2>/dev/null || true
     _banner
     echo "  请选择要运行的 Geekbench 版本："
     echo
-    echo "    1) Geekbench 5   ${GB5_VER}    老平台对照（已停更）"
-    echo "    2) Geekbench 6   ${GB6_VER}    当前主流，引用最多的分数"
-    echo "    3) Geekbench 7   ${GB7_VER}    2026 新标准，分数与 GB6 不可直接比较"
-    echo "    4) 全部           5 → 6 → 7（须下载约 1.5G，耗时较长）"
+    echo "    1) Geekbench 5"
+    echo "    2) Geekbench 6"
+    echo "    3) Geekbench 7"
+    echo "    4) 全部"
     echo
     local choice
     _read choice "  请输入序号 [默认 2]: " "2"
@@ -195,48 +197,9 @@ _gb_meta() {
     esac
 }
 
-##### 内存需求 MB #####
 _mem_need() { case "$1" in 5) echo 1280 ;; 6) echo 2048 ;; 7) echo 4096 ;; esac; }
 
-##### 地区判断 #####
-_detect_region() {
-    if [ -n "${GB_REGION:-}" ]; then
-        REGION=$(printf '%s' "$GB_REGION" | tr 'a-z' 'A-Z'); REGION_SRC="环境变量 GB_REGION"; return 0
-    fi
-    local loc="" u
-    for u in "https://www.qualcomm.cn/cdn-cgi/trace" "https://www.cloudflare.com/cdn-cgi/trace" "https://1.1.1.1/cdn-cgi/trace"; do
-        loc=$(curl -s --max-time 6 --connect-timeout 4 "$u" 2>/dev/null | awk -F= '/^loc=/{print $2; exit}')
-        if [ -n "$loc" ]; then REGION=$(printf '%s' "$loc" | tr 'a-z' 'A-Z'); REGION_SRC=$(printf '%s' "$u" | awk -F/ '{print $3}'); return 0; fi
-    done
-    loc=$(curl -s --max-time 6 --connect-timeout 4 "https://ipinfo.io/country" 2>/dev/null | tr -d '[:space:]')
-    if [ -n "$loc" ] && [ ${#loc} -eq 2 ]; then REGION=$(printf '%s' "$loc" | tr 'a-z' 'A-Z'); REGION_SRC="ipinfo.io"; return 0; fi
-    if curl -s -o /dev/null --max-time 6 --connect-timeout 4 "https://raw.githubusercontent.com/${REPO}/main/README.md"; then
-        REGION="XX"
-    else
-        REGION="CN"
-    fi
-    REGION_SRC="连通性推测"
-}
-
-_region_label() { if [ "$REGION" = "CN" ]; then echo "中国大陆 → 优先加速线路"; else echo "${REGION} → 优先直连线路"; fi; }
-
-##### 下载源列表 #####
-_sources() {
-    local f=$1
-    local rel="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${f}"
-    local prel="${PROXY}/${rel}"
-    if [ "$FORCED_MODE" = "proxy" ]; then
-        printf '%s\n%s\n%s\n' "$prel" "$CDN/$f" "$rel"
-    elif [ "$FORCED_MODE" = "direct" ]; then
-        printf '%s\n%s\n%s\n' "$rel" "$CDN/$f" "$prel"
-    elif [ "$REGION" = "CN" ]; then
-        printf '%s\n%s\n%s\n' "$prel" "$CDN/$f" "$rel"
-    else
-        printf '%s\n%s\n%s\n' "$rel" "$CDN/$f" "$prel"
-    fi
-}
-
-##### 人类可读体积 #####
+##### 体积显示 #####
 _hr() {
     if command -v numfmt >/dev/null 2>&1; then
         numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "$1B"
@@ -265,7 +228,7 @@ _ensure_deps() {
         else _red "无法自动安装，请手动安装：$missing"; exit 1; fi
     fi
     for c in curl tar gzip sha256sum awk sed grep free; do
-        _have "$c" || { _red "缺少命令 $c，退出（请手动安装后重试）"; exit 1; }
+        _have "$c" || { _red "缺少命令 $c，请安装后重试"; exit 1; }
     done
 }
 
@@ -275,15 +238,75 @@ _check_priv() {
     else _red "非 root 且无 sudo：无法添加 Swap，请用 root 运行"; exit 1; fi
 }
 
+##### 候选下载源（未排序）#####
+_pool() {
+    local f=$1 rel acc
+    rel="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${f}"
+    if [ "$DIRECT_ONLY" = 1 ]; then
+        printf '%s\n%s\n' "$rel" "$CDN/$f"
+        return 0
+    fi
+    for acc in $ACCELERATORS; do
+        printf '%s/%s\n' "$acc" "$rel"
+    done
+    printf '%s\n%s\n' "$rel" "$CDN/$f"
+}
+
+##### 单源测速（输出字节/秒，失败为 0）#####
+_probe() {
+    local url=$1 out code size time
+    out=$(curl -sL --max-time 8 --connect-timeout 4 -r 0-131071 --max-filesize 2097152 \
+               -o /dev/null -w '%{http_code} %{size_download} %{time_total}' "$url" 2>/dev/null)
+    code=${out%% *}
+    size=$(printf '%s' "$out" | awk '{print $2+0}')
+    time=$(printf '%s' "$out" | awk '{print $3+0}')
+    case "$code" in 200|206) ;; *) echo 0; return 0 ;; esac
+    [ "$size" -gt 0 ] || { echo 0; return 0; }
+    awk -v s="$size" -v t="$time" 'BEGIN{ if (t <= 0) t = 1; printf "%d\n", s/t }'
+}
+
+##### 并发测速并排序（结果缓存，重跑不再测）#####
+_rank_sources() {
+    local fname=$1 cache="$WORK_DIR/.src-order.${fname}"
+    if [ -s "$cache" ]; then cat "$cache"; return 0; fi
+
+    local -a pool=()
+    local u
+    while IFS= read -r u; do [ -n "$u" ] && pool+=("$u"); done < <(_pool "$fname")
+    [ ${#pool[@]} -eq 0 ] && return 1
+
+    local tmpd="$WORK_DIR/.probe.$$"
+    mkdir -p "$tmpd" || return 1
+    local i=0
+    for u in "${pool[@]}"; do
+        i=$((i + 1))
+        ( _probe "$u" > "$tmpd/$i" 2>/dev/null ) &
+    done
+    wait
+
+    local -a scored=()
+    i=0
+    for u in "${pool[@]}"; do
+        i=$((i + 1))
+        local sp=0
+        [ -s "$tmpd/$i" ] && sp=$(awk 'NR==1{print $1+0}' "$tmpd/$i")
+        scored+=("$(printf '%08d' "${sp:-0}")|$u")
+    done
+    printf '%s\n' "${scored[@]}" | sort -r | cut -d'|' -f2- > "$cache"
+    rm -rf "$tmpd"
+    cat "$cache"
+}
+
 ##### 校验 #####
-_verify_pkg() { # 文件 期望大小 期望sha 静默(1/0)
-    local f=$1 want_size=$2 want_sha=$3 quiet=${4:-0}
-    local err=""
+_verify_pkg() {
+    local f=$1 want_size=$2 want_sha=$3 quiet=${4:-0} err=""
     [ -s "$f" ] || err="文件不存在或为空"
     if [ -z "$err" ]; then
         local got_size
         got_size=$(stat -c%s "$f" 2>/dev/null || echo 0)
-        [ -n "$want_size" ] && [ "$got_size" != "$want_size" ] && err="大小不符：期望 $(_hr "$want_size")，实际 $(_hr "$got_size")"
+        if [ -n "$want_size" ] && [ "$got_size" != "$want_size" ]; then
+            err="大小不符：期望 $(_hr "$want_size")，实际 $(_hr "$got_size")"
+        fi
     fi
     if [ -z "$err" ]; then
         local got_sha
@@ -307,18 +330,21 @@ _curl_dl() {
     curl "${opts[@]}" "$url"
 }
 
-##### 多源下载 #####
+##### 多源下载（按测速顺序降级）#####
 _download() {
     local fname=$1 fsize=$2 fsha=$3 dest=$4
     local -a urls=()
-    local i=1 url rc last_rc=0 total
-    while IFS= read -r url; do urls+=("$url"); done < <(_sources "$fname")
-    total=${#urls[@]}
+    local u
+    while IFS= read -r u; do [ -n "$u" ] && urls+=("$u"); done < <(_rank_sources "$fname")
+    local total=${#urls[@]} i=1 rc last_rc=0
 
-    for url in "${urls[@]}"; do
+    [ "$total" -eq 0 ] && { _red "  没有可用下载源"; return 1; }
+
+    _gray "  按实测速度排序，共 ${total} 个源"
+    for u in "${urls[@]}"; do
         local host label
-        host=$(printf '%s' "$url" | awk -F/ '{print $3}')
-        if [ "$host" = "example.invalid" ]; then label="GitHub 加速 ${PROXY#*/}"; else label="$host"; fi
+        host=$(printf '%s' "$u" | awk -F/ '{print $3}')
+        if [ "$host" = "cdn.geekbench.com" ]; then label="官方 CDN"; else label="$host"; fi
         _blue "  源 ${i}/${total}：${label}"
         [ -s "$dest" ] && _gray "    续传已有分片 $(_hr "$(stat -c%s "$dest")") / $(_hr "$fsize")"
         _gray "    目标 $(_hr "$fsize")"
@@ -326,14 +352,14 @@ _download() {
         rc=0
         local attempt
         for attempt in 1 2; do
-            _curl_dl "$url" "$dest"; rc=$?
+            _curl_dl "$u" "$dest"; rc=$?
             [ $rc -eq 0 ] && break
             case $rc in
                 22) _red "    该源无此文件或拒绝访问（HTTP 错误），换源"; break ;;
                 33) _gray "    该源不支持续传，从头下载"; rm -f "$dest" ;;
-                6|7) _red "    域名解析/连接失败"; break ;;
+                6|7) _red "    域名解析 / 连接失败，换源"; break ;;
                 18) _yellow "    传输中断（分片保留），重试 ${attempt}/2"; sleep 2 ;;
-                28) _yellow "    连接超时或速度过低（分片保留），重试 ${attempt}/2"; sleep 2 ;;
+                28) _yellow "    超时或速度过低（分片保留），重试 ${attempt}/2"; sleep 2 ;;
                 *)  _yellow "    curl 退出码 $rc，重试 ${attempt}/2"; sleep 2 ;;
             esac
         done
@@ -349,19 +375,19 @@ _download() {
     done
 
     _red "  所有下载源均失败（最后退出码 ${last_rc}）"
-    echo "  可手动下载后放到 ${WORK_DIR} 再重跑本脚本："
-    echo "    直连：curl -fL -C - -o '${fname}' '${CDN}/${fname}'"
-    echo "    加速：curl -fL -C - -o '${fname}' '${PROXY}/https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${fname}'"
+    echo "  可手动下载后放到 ${WORK_DIR}，再重跑本脚本："
+    echo "    curl -fL -C - -o '${fname}' '${CDN}/${fname}'"
+    echo "    curl -fL -C - -o '${fname}' 'https://gh-proxy.com/https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${fname}'"
     return 1
 }
 
-##### 磁盘空间 #####
+##### 磁盘 #####
 _check_disk() {
-    local need_kb=$1 dir=$2 free_kb
-    free_kb=$(df -Pk "$dir" 2>/dev/null | awk 'NR==2{print $4}')
+    local need_kb=$1 free_kb
+    free_kb=$(df -Pk "$WORK_DIR" 2>/dev/null | awk 'NR==2{print $4}')
     [ -z "$free_kb" ] && return 0
     if [ "$free_kb" -lt "$need_kb" ]; then
-        _yellow "  提示：${dir} 剩余 $(_hr $((free_kb * 1024)))，本版本约需 $(_hr $((need_kb * 1024)))"
+        _yellow "  提示：剩余 $(_hr $((free_kb * 1024)))，本版本约需 $(_hr $((need_kb * 1024)))"
     fi
 }
 
@@ -410,8 +436,7 @@ _check_swap() {
 
 ##### 运行 #####
 _run_bench() {
-    local dir=$1 launcher=$2 out=$3
-    local rc
+    local dir=$1 launcher=$2 out=$3 rc
     ( cd "$dir" && exec ./"$launcher" --cpu ) 2>&1 \
         | tee "$out" \
         | grep --line-buffered -vE '^\[[0-9]+/[0-9]+:(WARNING|ERROR)\]' \
@@ -441,6 +466,40 @@ _parse_cpu_name() {
     awk '/^[[:space:]]+Name[[:space:]]/{sub(/^[[:space:]]+Name[[:space:]]+/,""); sub(/[[:space:]]+$/,""); print; exit}' "$1"
 }
 
+##### 终端没给分数时（GB5/GB6 只输出链接），去在线页面取 #####
+_fetch_scores_via_reader() {
+    local url=$1 txt
+    txt=$(curl -s --max-time 30 --connect-timeout 8 "https://r.jina.ai/${url}" 2>/dev/null)
+    [ -n "$txt" ] || return 1
+    printf '%s\n' "$txt" | awk -F'|' '
+        /Single-Core Score/ { s=$3; gsub(/[^0-9]/, "", s) }
+        /Multi-Core Score/  { m=$3; gsub(/[^0-9]/, "", m) }
+        END { if (s != "" && m != "") print s " " m }
+    '
+}
+
+_fetch_online_scores() {
+    local url=$1 html="$WORK_DIR/.page.html" out
+    local ua="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    rm -f "$html"
+    if ! curl -fsSL --max-time 25 --connect-timeout 8 -A "$ua" \
+            -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' \
+            -H 'Accept-Language: en-US,en;q=0.9' --compressed \
+            -o "$html" "$url" 2>/dev/null; then
+        wget -q -4 -U "$ua" -O "$html" "$url" 2>/dev/null || true
+    fi
+    if [ -s "$html" ]; then
+        out=$(grep -oE "class=['\"]score['\"][^>]*>[[:space:]]*[0-9]+" "$html" 2>/dev/null \
+              | grep -oE '[0-9]+$' | head -2 | tr '\n' ' ' | sed 's/ $//')
+        rm -f "$html"
+        [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
+    fi
+    printf '\033[0;90m%s\033[0m\n' "  直连页面被拦，改用文本镜像读取分数…" >&2
+    out=$(_fetch_scores_via_reader "$url")
+    [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
+    return 1
+}
+
 ##### 单版本 #####
 _do_one() {
     local ver=$1
@@ -457,7 +516,7 @@ _do_one() {
     _blue "  Geekbench ${ver}   ${fname}"
     _blue "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
-    _check_disk $(( (fsize / 1024) * 3 )) "$WORK_DIR"
+    _check_disk $(( (fsize / 1024) * 3 ))
 
     if _verify_pkg "$WORK_DIR/$fname" "$fsize" "$fsha" 1 2>/dev/null; then
         _green "  本地已有安装包，校验通过，跳过下载"
@@ -487,12 +546,16 @@ _do_one() {
     t1=$(date +%s); dur=$((t1 - t0))
 
     local scores single multi links url claim cpu k
-    scores=$(_parse_scores "$WORK_DIR/result-gb${ver}.txt")
-    single=$(printf '%s' "$scores" | awk '{print $1}')
-    multi=$(printf '%s' "$scores" | awk '{print $2}')
     links=$(_parse_links "$WORK_DIR/result-gb${ver}.txt")
     url=${links%%|*}
     claim=${links##*|}
+    scores=$(_parse_scores "$WORK_DIR/result-gb${ver}.txt")
+    if [ -z "$scores" ] && [ -n "$url" ]; then
+        _gray "  程序未输出分数，改从在线页面读取…"
+        scores=$(_fetch_online_scores "$url")
+    fi
+    single=$(printf '%s' "$scores" | awk '{print $1}')
+    multi=$(printf '%s' "$scores" | awk '{print $2}')
     cpu=$(_parse_cpu_name "$WORK_DIR/result-gb${ver}.txt")
 
     echo
@@ -506,6 +569,9 @@ _do_one() {
         printf "  │ 对比  https://browser.geekbench.com/search?k=%s&q=%s\n" "$k" "$(printf '%s' "$cpu" | sed 's/ /%20/g')"
     fi
     _green "  └──────────────────────────────────────────────────────────"
+    if [ -z "$single" ] && [ -n "$url" ]; then
+        _gray "  （本机访问 Geekbench Browser 被拦截，分数点在线链接看）"
+    fi
 
     {
         echo "[Geekbench ${ver}]  $(date '+%F %T %Z')"
@@ -516,7 +582,7 @@ _do_one() {
 
     if [ "$KEEP_FILES" = 0 ]; then
         rm -rf "${WORK_DIR:?}/$folder"
-        _gray "  已清理解压目录（安装包保留缓存，重跑免下载）"
+        _gray "  已清理解压目录"
     fi
     return 0
 }
@@ -529,37 +595,35 @@ _cleanup() {
     fi
     [ -n "${LC_ALL:-}" ] && unset LC_ALL
     if [ "$KEEP_FILES" = 0 ] && [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
-        find "$WORK_DIR" -maxdepth 1 -type d -name 'Geekbench-*-Linux*' -exec rm -rf {} + 2>/dev/null
+        rm -rf "${WORK_DIR:?}"
     fi
 }
 
 ##### 主流程 #####
 _main() {
     _parse_args "$@"
-    clear
+    clear 2>/dev/null || true
     _banner
 
     _check_priv
     _ensure_deps
     _check_arch
-    _detect_region
     _pick_versions
     _validate_versions
 
-    _blue "地区：$(_region_label)（来源：${REGION_SRC}）"
-    if [ -n "$FORCED_MODE" ]; then _blue "线路：强制 ${FORCED_MODE}"; else _blue "线路：自动切换"; fi
-    _blue "版本：$(printf '%s' "$SELECTED_VERS" | tr ' ' ',')"
-    echo
-
-    mkdir -p "$WORK_DIR" || { _red "无法创建工作目录 $WORK_DIR"; exit 1; }
-    if [ "$CLEAN_CACHE" = 1 ]; then
-        _yellow "清空缓存：$WORK_DIR"
-        rm -rf "${WORK_DIR:?}"/*
+    _blue "版本：$(printf '%s' "$SELECTED_VERS" | tr ' ' ',' | sed 's/,$//')"
+    if [ "$DIRECT_ONLY" = 1 ]; then
+        _blue "下载源：仅直连（官方 CDN / GitHub）"
+    else
+        _blue "下载源：官方 CDN + GitHub + 5 个公开加速站，测速后自动排序"
     fi
+
+    rm -rf "${WORK_DIR:?}"
+    mkdir -p "$WORK_DIR" || { _red "无法创建工作目录 $WORK_DIR"; exit 1; }
 
     if [ -z "${LC_ALL:-}" ] && locale -a 2>/dev/null | grep -qx "C"; then export LC_ALL=C; fi
 
-    SUMMARY_FILE="$PWD/geekbench-$(date +%Y%m%d-%H%M%S).txt"
+    SUMMARY_FILE="$WORK_DIR/.summary.txt"
     : > "$SUMMARY_FILE"
 
     local v
@@ -569,11 +633,12 @@ _main() {
 
     echo
     _blue "════════════════════ 汇总 ════════════════════"
-    if [ -s "$SUMMARY_FILE" ]; then cat "$SUMMARY_FILE"; fi
+    [ -s "$SUMMARY_FILE" ] && cat "$SUMMARY_FILE"
     [ -n "$RUN_FAIL" ] && _red "  失败版本：$(printf '%s' "$RUN_FAIL" | tr ' ' ',')"
-    _gray "  结果文件：$SUMMARY_FILE"
-    if [ -d "$WORK_DIR" ] && [ "$KEEP_FILES" = 0 ]; then
-        _gray "  安装包缓存：$WORK_DIR（$(_hr "$(du -sb "$WORK_DIR" 2>/dev/null | awk '{print $1+0}')")，加 -c 可清空）"
+    if [ "$KEEP_FILES" = 1 ] && [ -d "$WORK_DIR" ]; then
+        _gray "  已保留临时文件：$WORK_DIR"
+    else
+        _gray "  已清理临时文件，本机无残留"
     fi
     echo
 }
