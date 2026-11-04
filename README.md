@@ -65,6 +65,17 @@ bash gb.sh -d -v 6        # 只用官方 CDN / GitHub 直连
 
 只看 6 秒持续速度、不看瞬时突发速度，避免「前几秒飞快、后面龟速」的加速站被误选。下载过程中还会按该源实测速度动态设下限（实测速度的 1/4，最低 50KB/s），连续 20 秒掉破这个线就判死换源，分片保留接着下。
 
+## 自动跟进新版本
+
+Geekbench 出了新版，不需要任何人手动改脚本、传文件：
+
+- GitHub Actions 每天 UTC 04:17（北京时间 12:17）跑一次 `.github/workflows/update-geekbench.yml`
+- 版本号取自 AUR 的 `geekbench5` / `geekbench6` / `geekbench`（后者对应 GB7），再到官方 CDN 确认文件存在、算出字节数与 SHA-256
+- 有新版本就更新 `versions.tsv`、把新安装包传进 Release（滚动 tag `v1`）、删掉旧版本安装包，并自动提交
+- `gb.sh` 每次启动先拉 `versions.tsv`（拉不到才用脚本内置表），所以脚本本身不用动
+
+手动触发：仓库 **Actions → update-geekbench → Run workflow**。跑一次约 10 秒（无新版本时）；有新版本时按安装包大小算，GB7 那包约 1 分钟。
+
 ## 支持的版本与架构
 
 | 版本 | 版本号 | 说明 |

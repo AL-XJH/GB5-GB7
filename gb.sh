@@ -5,7 +5,7 @@
 #  用法（一条命令，国内国外通用）：
 #    bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/AL-XJH/GB5-GB7/main/gb.sh)
 #
-#  设计要点：
+#  自动更新：GitHub Actions 每天检测新版本，更新 versions.tsv 并同步 Release 安装包
 #    · 不区分国内外：两级测速（并发探活 + 3MB 持续抽样），按持续速度排序，快的先用，失败自动降级
 #    · 下载源 = 官方 CDN + GitHub Release + 多个公开 GitHub 加速站
 #    · 断点续传 + 卡顿检测（30 秒低于 50KB/s 立即换源）
