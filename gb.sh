@@ -12,7 +12,7 @@
 #    · 下载后强制校验字节数与 SHA-256，不一致立刻删掉换源重下
 #
 
-SCRIPT_VERSION="v1.1.5"
+SCRIPT_VERSION="v1.1.6"
 BUILD_DATE="2026-11-04"
 
 REPO="AL-XJH/GB5-GB7"
@@ -580,6 +580,20 @@ _parse_cpu_name() {
 }
 
 ##### 终端没给分数时（GB5/GB6 只输出链接），去在线页面取 #####
+# 三级兜底：直连页面 → microlink（CSS 选择器服务端抓取）→ r.jina.ai 文本镜像
+_fetch_scores_microlink() {
+    local url=$1 enc out s m
+    enc=$(printf '%s' "$url" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's#/#%2F#g' -e 's/?/%3F/g' -e 's/&/%26/g' -e 's/=/%3D/g')
+    out=$(curl -s --max-time 40 --connect-timeout 8 \
+        "https://api.microlink.io/?url=${enc}&meta=false&data.s.selector=.score&data.s.attr=text&data.m.selector=.score-container%3Anth-of-type%282%29%20.score&data.m.attr=text" \
+        2>/dev/null)
+    case "$out" in *'"status":"success"'*) ;; *) return 1 ;; esac
+    s=$(printf '%s' "$out" | grep -oE '"s":[0-9]+' | head -1 | grep -oE '[0-9]+')
+    m=$(printf '%s' "$out" | grep -oE '"m":[0-9]+' | head -1 | grep -oE '[0-9]+')
+    [ -n "$s" ] && [ -n "$m" ] && { printf '%s %s\n' "$s" "$m"; return 0; }
+    return 1
+}
+
 _fetch_scores_via_reader() {
     local url=$1 txt attempt
     for attempt in 1 2; do
@@ -611,7 +625,9 @@ _fetch_online_scores() {
         rm -f "$html"
         [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
     fi
-    printf '\033[0;90m%s\033[0m\n' "  直连页面被拦，改用文本镜像读取分数…" >&2
+    printf '\033[0;90m%s\033[0m\n' "  直连页面被拦，改用第三方抓取服务…" >&2
+    out=$(_fetch_scores_microlink "$url")
+    [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
     out=$(_fetch_scores_via_reader "$url")
     [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
     return 1

@@ -104,7 +104,7 @@ Geekbench 出了新版，不需要任何人手动改脚本、传文件：
 
 - Geekbench 需要联网把结果上传到 `browser.geekbench.com` 才会给出在线链接；纯 IPv6 机器可能上传失败（Geekbench 官方限制）。
 - **GB5 / GB6 的分数只存在于在线结果页**（CLI 只输出链接，官方 Tryout 版不给本地分数），GB7 会直接打印。
-- 取分链路：直连结果页 → `r.jina.ai` 文本镜像。本机 IP 被 Cloudflare 拦时自动走镜像；两条都不通就显示 `-`，此时结果页仍可点开看，也可以换台机器补取：
+- 取分链路：直连结果页 → `api.microlink.io`（服务端按 CSS 选择器抓取）→ `r.jina.ai` 文本镜像。三条都不通就显示 `-`；Geekbench 的 Cloudflare 会按来源 IP 拦截机房地址，第三方抓取服务也可能被拦或有每日免费额度，所以这是尽力而为。结果页始终可以点开看，也可以换台机器补取：
 
   ```bash
   bash gb.sh --score https://browser.geekbench.com/v5/cpu/24782859
