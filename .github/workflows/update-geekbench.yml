@@ -5,7 +5,7 @@ name: update-geekbench
 
 on:
   schedule:
-    - cron: "17 4 * * *"   # UTC 04:17 = 北京时间 12:17
+    - cron: "0 16 * * *"   # UTC 16:00 = 北京时间次日 00:00
   workflow_dispatch:        # 支持手动触发
 
 permissions:

@@ -69,7 +69,7 @@ bash gb.sh -d -v 6        # 只用官方 CDN / GitHub 直连
 
 Geekbench 出了新版，不需要任何人手动改脚本、传文件：
 
-- GitHub Actions 每天 UTC 04:17（北京时间 12:17）跑一次 `.github/workflows/update-geekbench.yml`
+- GitHub Actions 每天 UTC 16:00（北京时间 00:00）跑一次 `.github/workflows/update-geekbench.yml`
 - 版本号取自 AUR 的 `geekbench5` / `geekbench6` / `geekbench`（后者对应 GB7），再到官方 CDN 确认文件存在、算出字节数与 SHA-256
 - 有新版本就更新 `versions.tsv`、把新安装包传进 Release（滚动 tag `v1`）、删掉旧版本安装包，并自动提交
 - `gb.sh` 每次启动先拉 `versions.tsv`（拉不到才用脚本内置表），所以脚本本身不用动
