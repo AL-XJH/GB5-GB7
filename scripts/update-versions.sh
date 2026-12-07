@@ -6,7 +6,7 @@
 #      bash scripts/update-versions.sh versions.tsv
 #
 #  versions.tsv 每行： 主版本 \t 架构 \t 文件名 \t 字节数 \t SHA-256
-#  脚本 gb.sh 启动时会拉这个文件；拉不到就用内置表，所以这里挂了也不影响使用。
+#  可通过 CACHE_DIR 指定下载缓存目录，供后续 sync-assets.sh 复用安装包。
 #
 
 set -uo pipefail
@@ -14,6 +14,8 @@ set -uo pipefail
 CDN="https://cdn.geekbench.com"
 OUT="${1:-versions.tsv}"
 TMP="$(mktemp -d)"
+CACHE_DIR="${CACHE_DIR:-$TMP}"
+mkdir -p "$CACHE_DIR"
 trap 'rm -rf "$TMP"' EXIT
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
@@ -28,15 +30,26 @@ aur_pkg() {
 }
 
 aur_ver() {
-    local pkg=$1
-    curl -fsSL --max-time 20 "https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h=${pkg}" 2>/dev/null \
-        | sed -n 's/^pkgver=//p' | head -1
+    local pkg=$1 ver
+    ver=$(curl -fsSL --max-time 20 "https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h=${pkg}" 2>/dev/null \
+        | tr -d '\r' | sed -n 's/^pkgver=//p' | head -1 | tr -d "\"'[:space:]")
+    if [[ "$ver" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+        printf '%s\n' "$ver"
+    fi
 }
 
 ##### 当前 tsv 里记录的版本（用于 AUR 没跟上时不至于倒退）#####
 cur_ver() {
     [ -f "$OUT" ] || return 0
-    awk -F'\t' -v v="$1" '$1==v {print $3; exit}' "$OUT" | sed -nE 's/.*Geekbench-([0-9][0-9.]*)-.*/\1/p'
+    tr -d '\r' < "$OUT" \
+        | awk -F'\t' -v v="$1" '$1==v {print $3; exit}' \
+        | sed -nE 's/.*Geekbench-([0-9][0-9.]*)-.*/\1/p'
+}
+
+##### 取某个主版本+架构的旧记录 #####
+old_row() {
+    [ -f "$OUT" ] || return 0
+    tr -d '\r' < "$OUT" | awk -F'\t' -v v="$1" -v a="$2" '$1==v && $2==a {print; exit}'
 }
 
 ##### 某架构对应的文件名后缀 #####
@@ -55,18 +68,44 @@ ver_gt() {
 
 ##### CDN 上是否存在，返回字节数（不存在返回空）#####
 cdn_size() {
-    curl -fsIL --max-time 30 "$CDN/$1" 2>/dev/null | tr -d '\r' \
-        | awk 'tolower($1)=="content-length:"{print $2}' | tail -1
+    local sz
+    sz=$(curl -fsIL --max-time 30 "$CDN/$1" 2>/dev/null | tr -d '\r' \
+        | awk 'tolower($1)=="content-length:"{print $2}' | tail -1)
+    if [[ "$sz" =~ ^[0-9]+$ ]] && [ "$sz" -gt 0 ]; then
+        printf '%s\n' "$sz"
+    fi
 }
 
-##### 已记录过的哈希（同文件名同大小就复用，省得每次重下 2G）#####
+##### 已记录过的哈希（同文件名同大小就复用，省得每次重下）#####
 known_sha() {
     [ -f "$OUT" ] || return 0
-    awk -F'\t' -v f="$1" -v s="$2" '$3==f && $4==s {print $5; exit}' "$OUT"
+    tr -d '\r' < "$OUT" | awk -F'\t' -v f="$1" -v s="$2" '$3==f && $4==s {print $5; exit}'
+}
+
+##### 带断点续传和卡顿重试的下载 #####
+download_cdn() {
+    local fname=$1 dest=$2 want_size=$3
+    local try cur_bytes
+    for try in 1 2 3 4 5 6; do
+        cur_bytes=$(stat -c%s "$dest" 2>/dev/null || echo 0)
+        if [ "$cur_bytes" = "$want_size" ]; then
+            return 0
+        fi
+        log "  下载尝试 ${try}/6（已有 $((cur_bytes / 1024 / 1024))MB）"
+        if curl -fsSL -C - --connect-timeout 10 --max-time 1800 \
+                --speed-limit 51200 --speed-time 30 \
+                -o "$dest" "$CDN/$fname"; then
+            cur_bytes=$(stat -c%s "$dest" 2>/dev/null || echo 0)
+            [ "$cur_bytes" = "$want_size" ] && return 0
+            log "  大小不符（期望 ${want_size}，实际 ${cur_bytes}），删掉重试"
+            rm -f "$dest"
+        fi
+        sleep 5
+    done
+    return 1
 }
 
 rows=""
-changed=0
 
 for major in 5 6 7; do
     pkg=$(aur_pkg "$major")
@@ -95,30 +134,40 @@ for major in 5 6 7; do
         size=$(cdn_size "$fname")
         if [ -z "$size" ]; then
             log "  ${arch}: CDN 上没有 ${fname}，沿用旧记录"
-            if [ -f "$OUT" ]; then
-                old=$(awk -F'\t' -v v="$major" -v a="$arch" '$1==v && $2==a {print}' "$OUT")
-                [ -n "$old" ] && rows="${rows}${old}"$'\n'
-            fi
+            old=$(old_row "$major" "$arch")
+            [ -n "$old" ] && rows="${rows}${old}"$'\n'
             continue
         fi
 
         sha=$(known_sha "$fname" "$size")
         if [ -z "$sha" ]; then
             log "  ${arch}: 下载计算 SHA-256（$((size/1024/1024))MB）"
-            if ! curl -fsSL --max-time 1800 -o "$TMP/$fname" "$CDN/$fname"; then
-                log "  ${arch}: 下载失败，跳过"
+            if ! download_cdn "$fname" "$CACHE_DIR/$fname" "$size"; then
+                log "  ${arch}: 下载失败，沿用旧记录避免丢行"
+                rm -f "$CACHE_DIR/$fname"
+                old=$(old_row "$major" "$arch")
+                [ -n "$old" ] && rows="${rows}${old}"$'\n'
                 continue
             fi
-            sha=$(sha256sum "$TMP/$fname" | awk '{print $1}')
-            rm -f "$TMP/$fname"
+            sha=$(sha256sum "$CACHE_DIR/$fname" | awk '{print $1}')
+            # 若未使用外部 CACHE_DIR（即缓存就在 TMP），测完即删省磁盘
+            if [ "$CACHE_DIR" = "$TMP" ]; then
+                rm -f "$CACHE_DIR/$fname"
+            fi
         fi
         rows="${rows}${major}"$'\t'"${arch}"$'\t'"${fname}"$'\t'"${size}"$'\t'"${sha}"$'\n'
     done
 done
 
+if [ -z "$rows" ]; then
+    log "未生成任何有效版本行，保持原文件不动"
+    [ -n "${GITHUB_OUTPUT:-}" ] && echo "changed=false" >> "$GITHUB_OUTPUT"
+    exit 1
+fi
+
 printf '%s' "$rows" > "$TMP/new.tsv"
 
-if [ -f "$OUT" ] && diff -q "$TMP/new.tsv" "$OUT" >/dev/null 2>&1; then
+if [ -f "$OUT" ] && diff -q <(tr -d '\r' < "$OUT") "$TMP/new.tsv" >/dev/null 2>&1; then
     log "版本无变化"
     [ -n "${GITHUB_OUTPUT:-}" ] && echo "changed=false" >> "$GITHUB_OUTPUT"
     exit 0

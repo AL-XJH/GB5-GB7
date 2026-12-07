@@ -6,14 +6,23 @@
 #    bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/AL-XJH/GB5-GB7/main/gb.sh)
 #
 #  自动更新：GitHub Actions 每天检测新版本，更新 versions.tsv 并同步 Release 安装包
-#    · 不区分国内外：两级测速（并发探活 + 3MB 持续抽样），按持续速度排序，快的先用，失败自动降级
+#    · 不区分国内外：两级测速（并发探活 + 6 秒 / 16MB 持续抽样），按持续速度排序，失败自动降级
 #    · 下载源 = 官方 CDN + GitHub Release + 多个公开 GitHub 加速站
-#    · 断点续传 + 卡顿检测（30 秒低于 50KB/s 立即换源）
+#    · 断点续传 + 动态卡顿检测（按实测速度的 1/4 设下限，最低 50KB/s，连续 20 秒不达标即换源）
 #    · 下载后强制校验字节数与 SHA-256，不一致立刻删掉换源重下
 #
 
-SCRIPT_VERSION="v1.1.6"
-BUILD_DATE="2026-11-04"
+if [ -z "${BASH_VERSION:-}" ]; then
+    echo "错误：请使用 bash 运行本脚本（例如：bash gb.sh）" >&2
+    exit 1
+fi
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
+    echo "错误：需要 Bash 4.0 及以上版本（当前 ${BASH_VERSION}）" >&2
+    exit 1
+fi
+
+SCRIPT_VERSION="v1.2.0"
+BUILD_DATE="2026-12-07"
 
 REPO="AL-XJH/GB5-GB7"
 RELEASE_TAG="v1"
@@ -24,7 +33,6 @@ ACCELERATORS="
 https://gh-proxy.com
 https://gh-proxy.org
 https://ghfast.top
-https://ghproxy.cn
 https://ghproxy.net
 "
 
@@ -49,23 +57,74 @@ USE_COLOR=0
 SUMMARY_FILE=""
 RUN_OK=""
 RUN_FAIL=""
+CLEANUP_SCORE_DIR=""
+CPU_SUMMARY=""
+
+# 避免小数点被欧陆 locale 变成逗号，同时保持 UTF-8 字符处理正常
+export LC_NUMERIC=C
 
 ##### 颜色 #####
-[ -t 1 ] && USE_COLOR=1
-_c() { if [ "$USE_COLOR" = 1 ]; then printf '\033[%sm%s\033[0m\n' "$1" "$2"; else printf '%s\n' "$2"; fi; }
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    USE_COLOR=1
+fi
+_c()      { if [ "$USE_COLOR" = 1 ]; then printf '\033[%sm%s\033[0m\n' "$1" "$2"; else printf '%s\n' "$2"; fi; }
+_c_err()  { if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then printf '\033[%sm%s\033[0m\n' "$1" "$2" >&2; else printf '%s\n' "$2" >&2; fi; }
 _red()    { _c "1;31" "$1"; }
 _green()  { _c "1;32" "$1"; }
 _yellow() { _c "1;33" "$1"; }
 _blue()   { _c "1;36" "$1"; }
 _gray()   { _c "0;90" "$1"; }
+_gray_err(){ _c_err "0;90" "$1"; }
+
+##### 排版辅助（兼容中文双倍宽与跨终端）#####
+# 计算终端显示列宽（ASCII 计 1 列，常见中文/全角 3 字节 UTF-8 计 2 列）
+_disp_width() {
+    local s=$1 total ascii non_ascii old_lc=${LC_ALL:-}
+    LC_ALL=C
+    total=${#s}
+    ascii=$(printf '%s' "$s" | tr -cd '\000-\177')
+    non_ascii=$(( total - ${#ascii} ))
+    if [ -n "$old_lc" ]; then LC_ALL="$old_lc"; else unset LC_ALL; fi
+    printf '%d\n' $(( ${#ascii} + (non_ascii / 3) * 2 ))
+}
+
+_repeat_char() {
+    local ch=$1 n=$2 i=0 out=""
+    [ "$n" -le 0 ] && return 0
+    while [ "$i" -lt "$n" ]; do
+        out="${out}${ch}"
+        i=$((i + 1))
+    done
+    printf '%s' "$out"
+}
+
+_pad_right() {
+    local s=$1 target=$2 w pad
+    w=$(_disp_width "$s")
+    pad=$((target - w))
+    [ "$pad" -lt 0 ] && pad=0
+    printf '%s%*s' "$s" "$pad" ""
+}
+
+_banner_row() {
+    local left=$1 right=$2 lw rw gap
+    lw=$(_disp_width "$left")
+    rw=$(_disp_width "$right")
+    gap=$((60 - lw - rw))
+    [ "$gap" -lt 2 ] && gap=2
+    printf '%s%*s%s\n' "$left" "$gap" "" "$right"
+}
 
 ##### 横幅 #####
 _banner() {
+    local line1 line2
+    line1=$(_banner_row "  Geekbench 5 / 6 / 7  服务器一键测试" "${SCRIPT_VERSION}  ")
+    line2=$(_banner_row "  GB5 ${GB5_VER}  |  GB6 ${GB6_VER}  |  GB7 ${GB7_VER}" "${BUILD_DATE}  ")
     echo
-    _blue "═════════════════════════════════════════════════════"
-    _blue "   Geekbench 5 / 6 / 7  服务器一键测试   ${SCRIPT_VERSION}"
-    _blue "═════════════════════════════════════════════════════"
-    _gray "   GB5 ${GB5_VER}     GB6 ${GB6_VER}     GB7 ${GB7_VER}     ${BUILD_DATE}"
+    _blue "════════════════════════════════════════════════════════════"
+    _blue "$line1"
+    _gray "$line2"
+    _blue "════════════════════════════════════════════════════════════"
     echo
 }
 
@@ -90,17 +149,38 @@ _usage() {
   bash gb.sh -v 6 -d         只走直连，不用加速站
 
 下载源: 官方 CDN + GitHub Release + 公开加速站（启动时并发测速，自动排序）
-默认跑完清理干净，本机不留任何文件（-k 可保留）
+默认跑完清理干净，本机不留任何文件（-k 可保留并支持下次复用缓存）
 EOF
 }
 
 ##### 参数解析 #####
+_need_arg() {
+    if [ "$2" -lt 2 ] || [ -z "${3:-}" ]; then
+        _red "参数 ${1} 缺少值"
+        echo
+        _usage
+        exit 1
+    fi
+}
+
 _parse_args() {
     while [ $# -gt 0 ]; do
         case "$1" in
-            -v|--version)   SELECTED_VERS="${2:-}"; shift 2 ;;
+            -v|--version)
+                _need_arg "$1" "$#" "${2:-}"
+                SELECTED_VERS="$2"; shift 2 ;;
+            --version=*)
+                SELECTED_VERS="${1#*=}"
+                [ -n "$SELECTED_VERS" ] || { _red "参数 --version= 不能为空"; exit 1; }
+                shift ;;
             -d|--direct)    DIRECT_ONLY=1; shift ;;
-            -S|--score)     SCORE_URL="${2:-}"; shift 2 ;;
+            -S|--score)
+                _need_arg "$1" "$#" "${2:-}"
+                SCORE_URL="$2"; shift 2 ;;
+            --score=*)
+                SCORE_URL="${1#*=}"
+                [ -n "$SCORE_URL" ] || { _red "参数 --score= 不能为空"; exit 1; }
+                shift ;;
             -s|--skip-swap) SKIP_SWAP=1; shift ;;
             -k|--keep)      KEEP_FILES=1; shift ;;
             -y|--yes)       ASSUME_YES=1; shift ;;
@@ -110,11 +190,14 @@ _parse_args() {
     done
 }
 
-##### 交互读取（兼容 bash <(curl ...) 场景）#####
+##### 交互读取（兼容 bash <(curl ...) 与无控制终端场景）#####
+_has_tty() { (exec < /dev/tty) 2>/dev/null; }
+_is_tty()  { [ -t 0 ] && _has_tty; }
+
 _read() {
     local __var=$1 __prompt=$2 __def=${3:-}
     printf '%s' "$__prompt"
-    if [ -r /dev/tty ]; then
+    if _has_tty; then
         IFS= read -r "$__var" < /dev/tty || printf -v "$__var" '%s' "$__def"
     else
         IFS= read -r "$__var" || printf -v "$__var" '%s' "$__def"
@@ -122,8 +205,6 @@ _read() {
     [ -z "${!__var}" ] && printf -v "$__var" '%s' "$__def"
     return 0
 }
-
-_is_tty() { [ -t 0 ] && [ -r /dev/tty ]; }
 
 ##### 选择版本 #####
 _pick_versions() {
@@ -138,24 +219,26 @@ _pick_versions() {
         return 0
     fi
 
-    clear 2>/dev/null || true
-    _banner
     echo "  请选择要运行的 Geekbench 版本："
     echo
-    echo "    1) Geekbench 5"
-    echo "    2) Geekbench 6"
-    echo "    3) Geekbench 7"
-    echo "    4) 全部"
+    echo "    1) Geekbench 5   (${GB5_VER} · 老平台对照)"
+    echo "    2) Geekbench 6   (${GB6_VER} · 当前主流)"
+    echo "    3) Geekbench 7   (${GB7_VER} · 最新标准)"
+    echo "    4) 全部测试      (5 + 6 + 7)"
     echo
+
     local choice
-    _read choice "  请输入序号 [默认 2]: " "2"
+    while true; do
+        _read choice "  请输入序号 [1-4，默认 2]: " "2"
+        case "$choice" in
+            1|5) SELECTED_VERS="5"; break ;;
+            2|6) SELECTED_VERS="6"; break ;;
+            3|7) SELECTED_VERS="7"; break ;;
+            4|all|ALL) SELECTED_VERS="5 6 7"; break ;;
+            *) _red "  无效选项：${choice}，请输入 1-4（或版本号 5/6/7）" ;;
+        esac
+    done
     echo
-    case "$choice" in
-        1) SELECTED_VERS="5" ;;
-        3) SELECTED_VERS="7" ;;
-        4) SELECTED_VERS="5 6 7" ;;
-        *) SELECTED_VERS="6" ;;
-    esac
 }
 
 ##### 版本列表校验 #####
@@ -167,47 +250,70 @@ _validate_versions() {
             *) _red "无效版本：$v（只支持 5 / 6 / 7 / all）"; exit 1 ;;
         esac
     done
-    SELECTED_VERS=$(printf '%s\n' $out | sort -u | tr '\n' ' ')
+    SELECTED_VERS=$(printf '%s\n' $out | sort -u | tr '\n' ' ' | sed 's/ *$//')
     [ -z "$SELECTED_VERS" ] && { _red "未选择任何版本"; exit 1; }
 }
 
-##### 架构 #####
-_check_arch() {
-    if [ "$(getconf LONG_BIT 2>/dev/null)" != "64" ]; then
-        _red "只支持 64 位系统（当前 $(uname -m)）"
+##### 系统与架构 #####
+_check_os() {
+    local os
+    os=$(uname -s 2>/dev/null || echo "")
+    if [ "$os" != "Linux" ]; then
+        _red "只支持 Linux 系统（当前 ${os:-未知}）"
         exit 1
     fi
+}
+
+_check_arch() {
+    local bits=""
+    if _have getconf; then
+        bits=$(getconf LONG_BIT 2>/dev/null || true)
+        if [ -n "$bits" ] && [ "$bits" != "64" ]; then
+            _red "只支持 64 位系统（当前 $(uname -m)）"
+            exit 1
+        fi
+    fi
     case "$(uname -m)" in
-        x86_64|amd64)  ARCH="x86_64";  _blue "架构：x86_64" ;;
-        aarch64|arm64) ARCH="aarch64"; _blue "架构：aarch64（ARM 预览版）" ;;
-        riscv64)       ARCH="riscv64"; _blue "架构：riscv64（RISC-V 预览版）" ;;
+        x86_64|amd64)  ARCH="x86_64";  _blue "  系统架构：x86_64" ;;
+        aarch64|arm64) ARCH="aarch64"; _blue "  系统架构：aarch64（ARM 预览版）" ;;
+        riscv64)       ARCH="riscv64"; _blue "  系统架构：riscv64（RISC-V 预览版）" ;;
         *) _red "不支持的架构：$(uname -m)（仅 x86_64 / aarch64 / riscv64）"; exit 1 ;;
     esac
 }
 
 ##### 动态版本表（运行时从仓库拉 versions.tsv，拉不到就用内置表）#####
 declare -A GB_META=()
-VERSIONS_SRC="内置"
+VERSIONS_SRC="内置兜底"
 
 _load_versions() {
     local u data major arch fname size sha v f nv
-    local -a urls=("https://raw.githubusercontent.com/${REPO}/main/versions.tsv")
-    if [ "$DIRECT_ONLY" = 0 ]; then
-        for u in https://gh-proxy.com https://ghfast.top https://ghproxy.cn; do
+    local -a urls=()
+    if [ "$DIRECT_ONLY" = 1 ]; then
+        urls=("https://raw.githubusercontent.com/${REPO}/main/versions.tsv")
+    else
+        # 优先使用已验证稳定的加速站与直连，缩短阻塞等待
+        for u in https://gh-proxy.org https://gh-proxy.com https://ghfast.top; do
             urls+=("${u}/https://raw.githubusercontent.com/${REPO}/main/versions.tsv")
         done
+        urls+=("https://raw.githubusercontent.com/${REPO}/main/versions.tsv")
     fi
+
     for u in "${urls[@]}"; do
-        data=$(curl -fsSL --max-time 8 --connect-timeout 5 "$u" 2>/dev/null) || continue
+        data=$(curl -fsSL --max-time 5 --connect-timeout 3 "$u" 2>/dev/null) || continue
+        data=$(printf '%s' "$data" | tr -d '\r')
         [ -n "$data" ] || continue
-        printf '%s\n' "$data" | awk -F'\t' 'NF==5 && $1 ~ /^[567]$/ {ok=1} END{exit !ok}' || continue
+        printf '%s\n' "$data" | awk -F'\t' '
+            NF==5 && $1 ~ /^[567]$/ && $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9a-fA-F]{64}$/ { ok=1 }
+            END { exit !ok }
+        ' || continue
         while IFS=$'\t' read -r major arch fname size sha; do
-            [ -n "${major:-}" ] || continue
-            [ -n "${sha:-}" ] || continue
+            case "$major" in 5|6|7) ;; *) continue ;; esac
+            [[ "$size" =~ ^[0-9]+$ ]] || continue
+            [[ "$sha" =~ ^[0-9a-fA-F]{64}$ ]] || continue
             GB_META["${major}:${arch}"]="${fname} ${size} ${sha}"
         done <<< "$data"
         for v in 5 6 7; do
-            f=${GB_META["${v}:x86_64"]:-}
+            f=${GB_META["${v}:${ARCH:-x86_64}"]:-${GB_META["${v}:x86_64"]:-}}
             [ -n "$f" ] || continue
             f=${f%% *}
             nv=$(printf '%s' "$f" | sed -nE 's/.*Geekbench-([0-9][0-9.]*)-Linux.*/\1/p')
@@ -245,40 +351,63 @@ _mem_need() { case "$1" in 5) echo 1280 ;; 6) echo 2048 ;; 7) echo 4096 ;; esac;
 ##### 体积显示 #####
 _hr() {
     if command -v numfmt >/dev/null 2>&1; then
-        numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "$1B"
+        numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "${1}B"
     else
-        awk -v s="$1" 'BEGIN{split("B KB MB GB TB",u," ");i=1;while(s>=1024&&i<5){s/=1024;i++}printf "%.1f%s\n",s,u[i]}'
+        awk -v s="$1" 'BEGIN{split("B KiB MiB GiB TiB",u," ");i=1;while(s>=1024&&i<5){s/=1024;i++}printf "%.1f%s\n",s,u[i]}'
     fi
 }
 
-##### 依赖 #####
+_fmt_dur() {
+    local d=$1
+    if [ "$d" -ge 60 ]; then
+        printf '%d 分 %d 秒' $((d / 60)) $((d % 60))
+    else
+        printf '%d 秒' "$d"
+    fi
+}
+
+##### 依赖与权限 #####
 _have() { command -v "$1" >/dev/null 2>&1; }
+
+_init_priv() {
+    if [ "$(id -u)" -eq 0 ]; then
+        SUDO=""
+    elif _have sudo; then
+        SUDO="sudo"
+    else
+        SUDO=""
+    fi
+}
+
+_can_elevate() {
+    [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]
+}
 
 _ensure_deps() {
     local c missing="" pkgs=""
     for c in curl tar gzip sha256sum; do _have "$c" || missing="$missing $c"; done
     if [ -n "$missing" ]; then
-        _yellow "缺少依赖：$missing，尝试自动安装"
+        if ! _can_elevate; then
+            _red "缺少依赖：${missing}（非 root 且无 sudo，请手动安装后重试）"
+            exit 1
+        fi
+        _yellow "  缺少依赖：${missing}，尝试自动安装…"
         case " $missing " in *" curl "*) pkgs="$pkgs curl" ;; esac
         case " $missing " in *" tar "*)  pkgs="$pkgs tar" ;; esac
         case " $missing " in *" gzip "*) pkgs="$pkgs gzip" ;; esac
         case " $missing " in *" sha256sum "*) pkgs="$pkgs coreutils" ;; esac
-        if _have apt-get; then $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $pkgs
-        elif _have dnf;   then $SUDO dnf install -y $pkgs
-        elif _have yum;   then $SUDO yum install -y $pkgs
-        elif _have apk;   then $SUDO apk add --no-cache $pkgs
+        if _have apt-get; then
+            $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $pkgs 2>/dev/null \
+                || { $SUDO apt-get update -qq && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $pkgs; }
+        elif _have dnf;    then $SUDO dnf install -y $pkgs
+        elif _have yum;    then $SUDO yum install -y $pkgs
+        elif _have apk;    then $SUDO apk add --no-cache $pkgs
         elif _have pacman; then $SUDO pacman -Sy --noconfirm $pkgs
         else _red "无法自动安装，请手动安装：$missing"; exit 1; fi
     fi
-    for c in curl tar gzip sha256sum awk sed grep free; do
+    for c in curl tar gzip sha256sum awk sed grep; do
         _have "$c" || { _red "缺少命令 $c，请安装后重试"; exit 1; }
     done
-}
-
-_check_priv() {
-    if [ "$(id -u)" -eq 0 ]; then SUDO=""
-    elif _have sudo; then SUDO="sudo"
-    else _red "非 root 且无 sudo：无法添加 Swap，请用 root 运行"; exit 1; fi
 }
 
 ##### 候选下载源（未排序）#####
@@ -297,19 +426,28 @@ _pool() {
 
 ##### 单源测速：抽一小段算持续速度（输出字节/秒，失败为 0）#####
 _probe() {
-    local url=$1 maxb=${2:-196607} maxt=${3:-5} out code size time
+    local url=$1 maxb=${2:-196607} maxt=${3:-5} out code size time ctype
+    # 不设 --max-filesize，避免不支持 Range 的代理因返回完整 Content-Length 而被直接误杀
     out=$(curl -sL --max-time "$maxt" --connect-timeout 4 \
-               -r "0-${maxb}" --max-filesize $(( maxb * 2 )) \
-               -o /dev/null -w '%{http_code} %{size_download} %{time_total}' "$url" 2>/dev/null)
-    code=${out%% *}
-    size=$(printf '%s' "$out" | awk '{print $2+0}')
-    time=$(printf '%s' "$out" | awk '{print $3+0}')
+               -r "0-${maxb}" \
+               -o /dev/null -w '%{http_code} %{size_download} %{time_total} %{content_type}' "$url" 2>/dev/null)
+    read -r code size time ctype <<< "$out"
+    size=${size%.*}
+    size=${size:-0}
     case "$code" in 200|206) ;; *) echo 0; return 0 ;; esac
-    [ "$size" -gt 0 ] || { echo 0; return 0; }
-    awk -v s="$size" -v t="$time" 'BEGIN{ if (t <= 0) t = 1; printf "%d\n", s/t }'
+    case "${ctype,,}" in
+        text/html*|text/plain*|application/json*|application/xml*)
+            echo 0; return 0 ;;
+    esac
+    [ "$size" -gt 0 ] 2>/dev/null || { echo 0; return 0; }
+    # 若服务器返回 200 完整响应却瞬间结束且远小于抽样阈值，说明返回了异常小文件/错误页
+    if [ "$code" = "200" ] && [ "$size" -lt "$maxb" ] && awk -v t="${time:-0}" -v m="$maxt" 'BEGIN{exit !(t < m - 0.5)}'; then
+        echo 0; return 0
+    fi
+    awk -v s="$size" -v t="${time:-0}" 'BEGIN{ if (t <= 0) t = 0.001; printf "%.0f\n", s/t }'
 }
 
-##### 两级测速：并发探活 + 前几名顺序抽 8 秒 / 24MB 看持续速度 #####
+##### 两级测速：并发探活 + 前 3 名顺序抽 6 秒 / 16MB 看持续速度 #####
 # 输出：<字节/秒>|<URL>，按速度从快到慢
 _rank_sources() {
     local fname=$1 cache="$WORK_DIR/.src-order.${fname}"
@@ -320,7 +458,7 @@ _rank_sources() {
     while IFS= read -r u; do [ -n "$u" ] && pool+=("$u"); done < <(_pool "$fname")
     [ ${#pool[@]} -eq 0 ] && return 1
 
-    # 第一轮：并发 192KB 探活，把挂掉 / 超时 / 403 的先剔掉
+    # 第一轮：并发 192KB 探活，把挂掉 / 超时 / 403 / 错误页先剔掉
     local tmpd="$WORK_DIR/.probe.$$"
     mkdir -p "$tmpd" || return 1
     local i=0
@@ -336,29 +474,27 @@ _rank_sources() {
         i=$((i + 1))
         local sp=0
         [ -s "$tmpd/$i" ] && sp=$(awk 'NR==1{print $1+0}' "$tmpd/$i")
-        stage1+=("$(printf '%09d' "$sp")|$u")
+        stage1+=("${sp}|$u")
     done
     rm -rf "$tmpd"
 
     # 第二轮：对前 3 名顺序抽 16MB / 6 秒（并发会互相抢带宽，测出来不准）
     local -a ranked=() dead=()
     local line sp1 url sp2 n=0
-    while IFS= read -r line; do
-        sp1=${line%%|*}
-        url=${line#*|}
-        if [ "$((10#$sp1))" -le 0 ]; then
+    while IFS='|' read -r sp1 url; do
+        if [ "${sp1:-0}" -le 0 ]; then
             dead+=("0|$url")   # 探活失败的排到最后，仍然保留一次机会
             continue
         fi
         n=$((n + 1))
         if [ "$n" -le 3 ]; then
             sp2=$(_probe "$url" 16777215 6)
-            ranked+=("$(printf '%012d' "${sp2:-0}")|${sp1}|$url")
+            ranked+=("${sp2:-0}|${sp1}|$url")
         else
-            # 没进第二轮的，按第一轮成绩折算，排在后面
-            ranked+=("$(printf '%012d' "$(( 10#$sp1 / 4 ))")|${sp1}|$url")
+            # 没进第二轮的，按第一轮成绩折算排在后面
+            ranked+=("$(( sp1 / 4 ))|${sp1}|$url")
         fi
-    done < <(printf '%s\n' "${stage1[@]}" | sort -r)
+    done < <(printf '%s\n' "${stage1[@]}" | sort -t'|' -k1,1nr)
 
     if [ ${#ranked[@]} -eq 0 ]; then
         printf '%s\n' "${pool[@]}" | while IFS= read -r u; do printf '0|%s\n' "$u"; done > "$cache"
@@ -366,12 +502,33 @@ _rank_sources() {
         return 0
     fi
 
-    printf '%s\n' "${ranked[@]}" | sort -r | while IFS='|' read -r key sp1 url; do
-        printf '%d|%s\n' "$((10#$key))" "$url"
+    printf '%s\n' "${ranked[@]}" | sort -t'|' -k1,1nr | while IFS='|' read -r key sp1 url; do
+        printf '%s|%s\n' "$key" "$url"
     done > "$cache"
     [ ${#dead[@]} -gt 0 ] && printf '%s\n' "${dead[@]}" >> "$cache"
 
     cat "$cache"
+}
+
+##### 工具：文件大小与 gzip 头检查 #####
+_file_size() {
+    local f=$1
+    if stat -c%s "$f" >/dev/null 2>&1; then
+        stat -c%s "$f"
+    else
+        wc -c < "$f" | tr -d ' '
+    fi
+}
+
+_is_gzip_head() {
+    local f=$1 magic=""
+    [ -s "$f" ] || return 1
+    if _have od; then
+        magic=$(od -An -tx1 -N2 "$f" 2>/dev/null | tr -d ' \n')
+        [ "$magic" = "1f8b" ]
+        return $?
+    fi
+    gzip -t "$f" >/dev/null 2>&1
 }
 
 ##### 校验 #####
@@ -380,7 +537,7 @@ _verify_pkg() {
     [ -s "$f" ] || err="文件不存在或为空"
     if [ -z "$err" ]; then
         local got_size
-        got_size=$(stat -c%s "$f" 2>/dev/null || echo 0)
+        got_size=$(_file_size "$f" 2>/dev/null || echo 0)
         if [ -n "$want_size" ] && [ "$got_size" != "$want_size" ]; then
             err="大小不符：期望 $(_hr "$want_size")，实际 $(_hr "$got_size")"
         fi
@@ -407,44 +564,61 @@ _curl_dl() {
     curl "${opts[@]}" "$url"
 }
 
-##### 多源下载（先摊开测速结果，再按速度降级）#####
+##### 多源下载（先摊开测速结果，再按动态下限速度降级）#####
 _download() {
     local fname=$1 fsize=$2 fsha=$3 dest=$4
+    _gray "  正在测速筛选下载源（约 5~15 秒）…"
     local -a urls=() sps=()
     local u sp
     while IFS='|' read -r sp u; do
         [ -n "$u" ] && { urls+=("$u"); sps+=("${sp:-0}"); }
     done < <(_rank_sources "$fname")
-    local total=${#urls[@]} i=1 rc last_rc=0 idx=0 floor=204800
+    local total=${#urls[@]} i=1 rc last_rc=0 idx=0
 
     [ "$total" -eq 0 ] && { _red "  没有可用下载源"; return 1; }
 
-    _blue "  测速结果（各源 6 秒持续抽样）："
+    _blue "  测速结果（前 3 名 6 秒 / 16MB 持续抽样）："
     idx=0
     while [ "$idx" -lt "$total" ]; do
-        local h nm
+        local h nm spd_txt
         h=$(printf '%s' "${urls[idx]}" | awk -F/ '{print $3}')
         if [ "$h" = "cdn.geekbench.com" ]; then nm="官方 CDN"; else nm="$h"; fi
         if [ "${sps[idx]:-0}" -gt 0 ]; then
-            printf '    %-2d %-24s %s\n' "$((idx + 1))" "$nm" "$(_hr "${sps[idx]}")/s"
+            spd_txt="$(_hr "${sps[idx]}")/s"
         else
-            printf '    %-2d %-24s %s\n' "$((idx + 1))" "$nm" "不通"
+            spd_txt="不通"
         fi
+        printf '    %-2d %s  %s\n' "$((idx + 1))" "$(_pad_right "$nm" 22)" "$spd_txt"
         idx=$((idx + 1))
     done
     echo
 
     idx=0
     for u in "${urls[@]}"; do
-        local host label lim spd
+        local host label lim spd had_partial=0
         host=$(printf '%s' "$u" | awk -F/ '{print $3}')
         if [ "$host" = "cdn.geekbench.com" ]; then label="官方 CDN"; else label="$host"; fi
         spd=${sps[idx]:-0}
-        lim=$floor
         idx=$((idx + 1))
 
+        # 按该源实测速度的 1/4 设动态下限，限幅 [50KB/s, 1MB/s]；未测出速度时用 50KB/s
+        if [ "$spd" -gt 0 ]; then
+            lim=$(( spd / 4 ))
+            [ "$lim" -lt 51200 ] && lim=51200
+            [ "$lim" -gt 1048576 ] && lim=1048576
+        else
+            lim=51200
+        fi
+
+        # 续传前确认已有分片是有效 gzip，避免把 200 HTML 错误页拼进安装包
+        if [ -s "$dest" ] && ! _is_gzip_head "$dest"; then
+            _yellow "    检测到残留分片非 gzip 格式，已清理重下"
+            rm -f "$dest"
+        fi
+        [ -s "$dest" ] && had_partial=1
+
         _blue "  源 ${i}/${total}：${label}"
-        [ -s "$dest" ] && _gray "    续传已有分片 $(_hr "$(stat -c%s "$dest")") / $(_hr "$fsize")"
+        [ "$had_partial" = 1 ] && _gray "    续传已有分片 $(_hr "$(_file_size "$dest")") / $(_hr "$fsize")"
         _gray "    目标 $(_hr "$fsize")，低于 $(_hr "$lim")/s 持续 20 秒即换源"
 
         rc=0
@@ -454,7 +628,7 @@ _download() {
             [ $rc -eq 0 ] && break
             case $rc in
                 22) _red "    该源无此文件或拒绝访问（HTTP 错误），换源"; break ;;
-                33) _gray "    该源不支持续传，从头下载"; rm -f "$dest" ;;
+                33) _gray "    该源不支持断点续传，从头下载"; rm -f "$dest"; had_partial=0 ;;
                 6|7) _red "    域名解析 / 连接失败，换源"; break ;;
                 18) _yellow "    传输中断（分片保留），重试 ${attempt}/2"; sleep 2 ;;
                 28) _yellow "    速度掉到 $(_hr "$lim")/s 以下，换源（分片保留）"; break ;;
@@ -471,21 +645,23 @@ _download() {
             rm -f "$dest"
         else
             _red "    源 ${i}/${total} 失败（退出码 ${rc}）"
-            if [ $rc -eq 22 ]; then
+            # 如果之前已经下了一半有效分片（非本次产生），不因当前源 404/502(rc=22) 而销毁旧分片
+            if [ $rc -eq 22 ] && [ "$had_partial" = 0 ]; then
                 rm -f "$dest"
             elif [ -s "$dest" ]; then
-                _gray "    已保留分片 $(_hr "$(stat -c%s "$dest")")，下一个源接着续传"
+                if _is_gzip_head "$dest"; then
+                    _gray "    已保留分片 $(_hr "$(_file_size "$dest")")，下一个源接着续传"
+                else
+                    rm -f "$dest"
+                fi
             fi
         fi
         last_rc=$rc
-        # 全都慢的时候逐步放宽下限，避免把所有源都判死后一个都下不完
-        floor=$(( floor / 2 ))
-        [ "$floor" -lt 51200 ] && floor=51200
         i=$((i + 1))
     done
 
     _red "  所有下载源均失败（最后退出码 ${last_rc}）"
-    echo "  可手动下载后放到 ${WORK_DIR}，再重跑本脚本："
+    echo "  可手动下载后放到 ${WORK_DIR}，再重跑本脚本（可自动校验复用）："
     echo "    curl -fL -C - -o '${fname}' '${CDN}/${fname}'"
     echo "    curl -fL -C - -o '${fname}' 'https://gh-proxy.com/https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${fname}'"
     return 1
@@ -493,74 +669,122 @@ _download() {
 
 ##### 磁盘 #####
 _check_disk() {
-    local need_kb=$1 free_kb
+    local need_kb=$1 free_kb fstype
     free_kb=$(df -Pk "$WORK_DIR" 2>/dev/null | awk 'NR==2{print $4}')
-    [ -z "$free_kb" ] && return 0
-    if [ "$free_kb" -lt "$need_kb" ]; then
-        _yellow "  提示：剩余 $(_hr $((free_kb * 1024)))，本版本约需 $(_hr $((need_kb * 1024)))"
+    fstype=$(df -PT "$WORK_DIR" 2>/dev/null | awk 'NR==2{print $2}')
+    if [ "$fstype" = "tmpfs" ] || [ "$fstype" = "ramfs" ]; then
+        _yellow "  提示：当前工作目录位于内存盘 (${fstype})，占用空间将直接消耗可用内存"
+    fi
+    if [ -n "$free_kb" ] && [ "$free_kb" -lt "$need_kb" ]; then
+        _yellow "  提示：剩余磁盘 $(_hr $((free_kb * 1024)))，本版本约需 $(_hr $((need_kb * 1024)))"
     fi
 }
 
+##### 内存读取（直接读 /proc/meminfo，兼容 BusyBox 与所有 Linux 发行版）#####
+_read_mem_mb() {
+    awk '
+        /^MemTotal:/     { t=$2 }
+        /^MemAvailable:/ { a=$2 }
+        /^MemFree:/      { f=$2 }
+        /^Buffers:/      { b=$2 }
+        /^Cached:/       { c=$2 }
+        /^SwapFree:/     { s=$2 }
+        END {
+            if (a == "" && f != "") a = f + b + c
+            printf "%d %d %d\n", int(t/1024), int(a/1024), int(s/1024)
+        }
+    ' /proc/meminfo 2>/dev/null
+}
+
 ##### Swap #####
+_drop_temp_swap() {
+    if [ -n "$SWAP_ADDED" ]; then
+        $SUDO swapoff "$WORK_DIR/swapfile" 2>/dev/null || true
+        rm -f "$WORK_DIR/swapfile"
+        SWAP_ADDED=""
+    fi
+}
+
 _add_swap() {
-    local need_mb=$1 avail_mb=$2 swap_mb=$3
+    local need_mb=$1 avail_mb=$2
+    local fstype
+    fstype=$(df -PT "$WORK_DIR" 2>/dev/null | awk 'NR==2{print $2}')
+    if [ "$fstype" = "tmpfs" ] || [ "$fstype" = "ramfs" ]; then
+        _yellow "  ! 工作目录位于 ${fstype}，不支持创建 Swap 文件，跳过"
+        return 1
+    fi
+    if ! _can_elevate; then
+        _yellow "  ! 非 root 且无 sudo，无法挂载临时 Swap"
+        return 1
+    fi
+
+    # 若上一轮已挂过临时 Swap，先安全卸载再重新按当前缺口计算，避免内核泄漏已删除的 swapfile
+    _drop_temp_swap
+    local _t _a swap_mb
+    read -r _t _a swap_mb < <(_read_mem_mb)
+    swap_mb=${swap_mb:-0}
+
     local add=$((need_mb - avail_mb - swap_mb + 256))
     [ "$add" -lt 256 ] && add=256
     local file="$WORK_DIR/swapfile"
-    rm -f "$file"
-    _yellow "  正在添加 ${add}MiB Swap（测试结束自动移除）…"
-    if ! fallocate -l "${add}M" "$file" 2>/dev/null; then
-        dd if=/dev/zero of="$file" bs=1M count="$add" status=none || { _red "  创建 Swap 文件失败"; return 1; }
+    _yellow "  正在添加 ${add}MiB 临时 Swap（测试结束自动移除）…"
+    if ! $SUDO fallocate -l "${add}M" "$file" 2>/dev/null; then
+        $SUDO dd if=/dev/zero of="$file" bs=1M count="$add" >/dev/null 2>&1 \
+            || { _red "  创建 Swap 文件失败"; rm -f "$file"; return 1; }
     fi
-    chmod 600 "$file"
-    mkswap "$file" >/dev/null 2>&1 || { _red "  mkswap 失败"; rm -f "$file"; return 1; }
-    if swapon "$file" 2>/dev/null; then SWAP_ADDED=1; return 0; fi
-    _red "  swapon 失败"; rm -f "$file"; return 1
+    $SUDO chmod 600 "$file"
+    $SUDO mkswap "$file" >/dev/null 2>&1 || { _red "  mkswap 失败"; $SUDO rm -f "$file"; return 1; }
+    if $SUDO swapon "$file" 2>/dev/null; then SWAP_ADDED=1; return 0; fi
+    _red "  swapon 失败"; $SUDO rm -f "$file"; return 1
 }
 
 _check_swap() {
     [ "$SKIP_SWAP" = 1 ] && { _gray "  已跳过内存检测（-s）"; return 0; }
     local need_mb mem_mb avail_mb swap_mb total
     need_mb=$(_mem_need "$1")
-    mem_mb=$(free -m | awk '/^Mem:/{print $2}')
-    avail_mb=$(free -m | awk '/^Mem:/{print $7}')
-    swap_mb=$(free -m | awk '/^Swap:/{print $4}')
-    [ -z "$avail_mb" ] && avail_mb=$(( mem_mb / 2 ))
-    [ -z "$swap_mb" ] && swap_mb=0
+    read -r mem_mb avail_mb swap_mb < <(_read_mem_mb)
+    mem_mb=${mem_mb:-0}; avail_mb=${avail_mb:-0}; swap_mb=${swap_mb:-0}
     total=$((avail_mb + swap_mb))
-    _gray "  总内存 ${mem_mb}MiB，当前可用 ${avail_mb}MiB + 空闲 Swap ${swap_mb}MiB（GB${1} 建议 ≥ ${need_mb}MiB）"
+    _gray "  内存：总计 ${mem_mb}MiB | 可用 ${avail_mb}MiB + 空闲 Swap ${swap_mb}MiB（GB${1} 建议 ≥ ${need_mb}MiB）"
     if [ "$total" -ge "$need_mb" ]; then return 0; fi
 
     if [ "$ASSUME_YES" = 1 ] || ! _is_tty; then
-        _add_swap "$need_mb" "$avail_mb" "$swap_mb" && _green "  ✓ 已临时增加 Swap" \
+        _add_swap "$need_mb" "$avail_mb" && _green "  ✓ 已临时增加 Swap" \
             || _yellow "  ! Swap 添加失败，继续测试（可能 OOM 或分数偏低）"
         return 0
     fi
 
-    echo "  可用内存 ${avail_mb}MiB（GB${1} 建议 ≥ ${need_mb}MiB），可能 OOM 或分数偏低。"
-    echo "    1) 自动添加临时 Swap（测完移除，推荐）"
-    echo "    2) 直接测，不管"
+    echo "  当前可用资源 ${total}MiB（GB${1} 建议 ≥ ${need_mb}MiB），可能 OOM 或分数偏低。"
+    echo "    1) 自动添加临时 Swap（测完自动移除，推荐）"
+    echo "    2) 直接开跑，不加 Swap"
     local choice
     _read choice "  请选择 [默认 1]: " "1"
     [ "$choice" = "2" ] && return 0
-    _add_swap "$need_mb" "$avail_mb" "$swap_mb" && _green "  ✓ 已临时增加 Swap" || _yellow "  ! Swap 添加失败"
+    _add_swap "$need_mb" "$avail_mb" && _green "  ✓ 已临时增加 Swap" || _yellow "  ! Swap 添加失败"
     return 0
 }
 
 ##### 运行 #####
 _run_bench() {
     local dir=$1 launcher=$2 out=$3 rc
-    ( cd "$dir" && exec ./"$launcher" --cpu ) 2>&1 \
-        | tee "$out" \
-        | grep --line-buffered -vE '^\[[0-9]+/[0-9]+:(WARNING|ERROR)\]' \
-        | sed -u 's/\r$//'
+    if echo "" | grep --line-buffered "" >/dev/null 2>&1 && echo "" | sed -u '' >/dev/null 2>&1; then
+        ( cd "$dir" && exec ./"$launcher" --cpu ) 2>&1 \
+            | tee "$out" \
+            | grep --line-buffered -vE '^\[[0-9]+/[0-9]+:(WARNING|ERROR)\]' \
+            | sed -u 's/\r$//'
+    else
+        ( cd "$dir" && exec ./"$launcher" --cpu ) 2>&1 \
+            | tee "$out" \
+            | awk '!/^\[[0-9]+\/[0-9]+:(WARNING|ERROR)\]/{ sub(/\r$/, ""); print; fflush() }'
+    fi
     rc=${PIPESTATUS[0]}
     return $rc
 }
 
-##### 解析 #####
+##### 解析与 URL 编码 #####
 _parse_scores() {
     awk '
+        { gsub(/\r/, "") }
         /^(Geekbench [0-9]+ Score|Benchmark Summary)/ { inblk=1; next }
         inblk && /Single-Core Score/ { s=$NF }
         inblk && /Multi-Core Score/  { m=$NF }
@@ -570,26 +794,40 @@ _parse_scores() {
 
 _parse_links() {
     local url claim
-    url=$(grep -oE 'https://browser\.geekbench\.com/v[0-9]+/cpu/[0-9]+' "$1" | head -1)
-    claim=$(grep -oE 'https://browser\.geekbench\.com/v[0-9]+/cpu/[0-9]+/claim\?key=[0-9]+' "$1" | head -1)
+    url=$(tr -d '\r' < "$1" | grep -oE 'https://browser\.geekbench\.com/v[0-9]+/cpu/[0-9]+' | head -1)
+    claim=$(tr -d '\r' < "$1" | grep -oE 'https://browser\.geekbench\.com/v[0-9]+/cpu/[0-9]+/claim\?key=[0-9]+' | head -1)
     printf '%s|%s\n' "$url" "$claim"
 }
 
 _parse_cpu_name() {
-    awk '/^[[:space:]]+Name[[:space:]]/{sub(/^[[:space:]]+Name[[:space:]]+/,""); sub(/[[:space:]]+$/,""); print; exit}' "$1"
+    awk '{ gsub(/\r/, "") } /^[[:space:]]+Name[[:space:]]/{sub(/^[[:space:]]+Name[[:space:]]+/,""); sub(/[[:space:]]+$/,""); print; exit}' "$1"
+}
+
+_url_encode() {
+    LC_ALL=C awk -v s="$1" 'BEGIN {
+        for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i
+        out = ""
+        n = length(s)
+        for (i = 1; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (c ~ /^[A-Za-z0-9._~-]$/) out = out c
+            else out = out sprintf("%%%02X", ord[c])
+        }
+        print out
+    }'
 }
 
 ##### 终端没给分数时（GB5/GB6 只输出链接），去在线页面取 #####
 # 三级兜底：直连页面 → microlink（CSS 选择器服务端抓取）→ r.jina.ai 文本镜像
 _fetch_scores_microlink() {
     local url=$1 enc out s m
-    enc=$(printf '%s' "$url" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's#/#%2F#g' -e 's/?/%3F/g' -e 's/&/%26/g' -e 's/=/%3D/g')
+    enc=$(_url_encode "$url")
     out=$(curl -s --max-time 40 --connect-timeout 8 \
         "https://api.microlink.io/?url=${enc}&meta=false&data.s.selector=.score&data.s.attr=text&data.m.selector=.score-container%3Anth-of-type%282%29%20.score&data.m.attr=text" \
         2>/dev/null)
     case "$out" in *'"status":"success"'*) ;; *) return 1 ;; esac
-    s=$(printf '%s' "$out" | grep -oE '"s":[0-9]+' | head -1 | grep -oE '[0-9]+')
-    m=$(printf '%s' "$out" | grep -oE '"m":[0-9]+' | head -1 | grep -oE '[0-9]+')
+    s=$(printf '%s' "$out" | grep -oE '"s"[[:space:]]*:[[:space:]]*"?[0-9,]+"?' | head -1 | tr -cd '0-9')
+    m=$(printf '%s' "$out" | grep -oE '"m"[[:space:]]*:[[:space:]]*"?[0-9,]+"?' | head -1 | tr -cd '0-9')
     [ -n "$s" ] && [ -n "$m" ] && { printf '%s %s\n' "$s" "$m"; return 0; }
     return 1
 }
@@ -610,22 +848,27 @@ _fetch_scores_via_reader() {
 }
 
 _fetch_online_scores() {
-    local url=$1 html="$WORK_DIR/.page.html" out
+    local url=$1 tmpdir=${2:-$WORK_DIR}
+    local html="$tmpdir/.page.html" out s m
     local ua="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    # 去掉 /claim?... 后缀，确保抓取页面正文
+    url=$(printf '%s' "$url" | sed -E 's#/claim(\?.*)?$##')
     rm -f "$html"
-    if ! curl -fsSL --max-time 25 --connect-timeout 8 -A "$ua" \
+    if curl -fsSL --max-time 20 --connect-timeout 8 -A "$ua" \
             -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' \
             -H 'Accept-Language: en-US,en;q=0.9' --compressed \
-            -o "$html" "$url" 2>/dev/null; then
-        wget -q -4 -U "$ua" -O "$html" "$url" 2>/dev/null || true
-    fi
-    if [ -s "$html" ]; then
+            -o "$html" "$url" 2>/dev/null && [ -s "$html" ]; then
         out=$(grep -oE "class=['\"]score['\"][^>]*>[[:space:]]*[0-9]+" "$html" 2>/dev/null \
-              | grep -oE '[0-9]+$' | head -2 | tr '\n' ' ' | sed 's/ $//')
+              | grep -oE '[0-9]+$' | head -2 | tr '\n' ' ' | sed 's/ *$//')
         rm -f "$html"
-        [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
+        read -r s m <<< "$out"
+        if [ -n "$s" ] && [ -n "$m" ]; then
+            printf '%s %s\n' "$s" "$m"
+            return 0
+        fi
     fi
-    printf '\033[0;90m%s\033[0m\n' "  直连页面被拦，改用第三方抓取服务…" >&2
+    rm -f "$html"
+    _gray_err "  直连页面被拦，改用第三方抓取服务…"
     out=$(_fetch_scores_microlink "$url")
     [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
     out=$(_fetch_scores_via_reader "$url")
@@ -637,8 +880,11 @@ _fetch_online_scores() {
 _show_fail_hint() {
     local log=$1 ver=${2:-5} rc=${3:-0}
     local oom=""
-    if command -v dmesg >/dev/null 2>&1; then
-        oom=$(dmesg 2>/dev/null | tail -40 | grep -iE 'killed process|out of memory' | tail -1)
+    if _have dmesg; then
+        oom=$(dmesg 2>/dev/null | tail -40 | grep -iE 'killed process|out of memory' | tail -1 || true)
+        if [ -z "$oom" ] && _can_elevate && [ -n "$SUDO" ]; then
+            oom=$($SUDO -n dmesg 2>/dev/null | tail -40 | grep -iE 'killed process|out of memory' | tail -1 || true)
+        fi
     fi
     if [ -n "$oom" ]; then
         _red "  内核日志显示内存不足：${oom}"
@@ -655,10 +901,9 @@ _show_fail_hint() {
             *)  _red "  退出码 ${rc}：被信号 ${sig} 终止" ;;
         esac
     fi
-    local mem avail
-    mem=$(free -m 2>/dev/null | awk '/^Mem:/{print $2}')
-    avail=$(free -m 2>/dev/null | awk '/^Mem:/{print $7}')
-    [ -n "$mem" ] && _gray "  总内存 ${mem}MiB，当前可用 ${avail}MiB（GB${ver} 建议 ≥ $(_mem_need "$ver")MiB 可用）"
+    local mem avail _swap
+    read -r mem avail _swap < <(_read_mem_mb)
+    [ "${mem:-0}" -gt 0 ] && _gray "  总内存 ${mem}MiB，当前可用 ${avail}MiB（GB${ver} 建议 ≥ $(_mem_need "$ver")MiB 可用）"
     _gray "  完整日志：${log}（已保留，排查完 rm -rf \"${WORK_DIR}\" 清掉即可）"
 }
 
@@ -667,9 +912,7 @@ _do_one() {
     local ver=$1
     local meta fname fsize fsha folder launcher
     meta=$(_gb_meta "$ver") || { _red "内部错误：缺 GB${ver}/${ARCH} 元数据"; return 1; }
-    fname=$(printf '%s' "$meta" | awk '{print $1}')
-    fsize=$(printf '%s' "$meta" | awk '{print $2}')
-    fsha=$(printf '%s' "$meta" | awk '{print $3}')
+    read -r fname fsize fsha <<< "$meta"
     folder="${fname%.tar.gz}"
     launcher="geekbench${ver}"
 
@@ -681,78 +924,90 @@ _do_one() {
     _check_disk $(( (fsize / 1024) * 3 ))
 
     if _verify_pkg "$WORK_DIR/$fname" "$fsize" "$fsha" 1 2>/dev/null; then
-        _green "  本地已有安装包，校验通过，跳过下载"
+        _green "  ✓ 本地已有安装包，校验通过，跳过下载"
     else
         rm -f "$WORK_DIR/$fname"
-        _yellow "  下载中…"
         _download "$fname" "$fsize" "$fsha" "$WORK_DIR/$fname" || return 1
     fi
 
     rm -rf "${WORK_DIR:?}/$folder"
-    _gray "  解压中…"
+    _gray "  解压安装包…"
     tar -xzf "$WORK_DIR/$fname" -C "$WORK_DIR" || { _red "  解压失败，文件可能损坏"; rm -f "$WORK_DIR/$fname"; return 1; }
     [ -x "$WORK_DIR/$folder/$launcher" ] || { _red "  未找到可执行文件 ${launcher}"; return 1; }
 
+    # 非保留模式下解压完立刻删压缩包，避免连测 5/6/7 时多份大包堆积占用磁盘
+    if [ "$KEEP_FILES" = 0 ]; then
+        rm -f "$WORK_DIR/$fname"
+    fi
+
     _check_swap "$ver"
 
+    local threads
+    threads=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo '?')
     echo
-    _yellow "  测试开始（$(nproc 2>/dev/null || echo '?') 线程）："
+    _yellow "  ▶ 测试开始（${threads} 线程）："
     echo
     local t0 t1 dur
     t0=$(date +%s)
     local bench_rc
     _run_bench "$WORK_DIR/$folder" "$launcher" "$WORK_DIR/result-gb${ver}.txt"
     bench_rc=$?
-    if [ "$bench_rc" -ne 0 ]; then
-        _red "  测试进程异常退出（退出码 ${bench_rc}）"
-        echo "  ── 输出末尾 ──────────────────────────────────"
-        tail -12 "$WORK_DIR/result-gb${ver}.txt" 2>/dev/null | sed 's/^/    /'
-        echo "  ─────────────────────────────────────────────"
-        if grep -qE 'browser\.geekbench\.com/v[0-9]+/cpu/[0-9]+' "$WORK_DIR/result-gb${ver}.txt"; then
-            _yellow "  但结果已上传成功，继续取分数"
-        else
-            KEEP_DIR=1
-            _red "  没有拿到结果链接，按失败处理"
-            _show_fail_hint "$WORK_DIR/result-gb${ver}.txt" "$ver" "$bench_rc"
-            return 1
-        fi
-    fi
-    t1=$(date +%s); dur=$((t1 - t0))
 
     local scores single multi links url claim cpu k
     links=$(_parse_links "$WORK_DIR/result-gb${ver}.txt")
     url=${links%%|*}
     claim=${links##*|}
     scores=$(_parse_scores "$WORK_DIR/result-gb${ver}.txt")
+
+    if [ "$bench_rc" -ne 0 ]; then
+        _red "  测试进程异常退出（退出码 ${bench_rc}）"
+        echo "  ── 输出末尾 ──────────────────────────────────────────────"
+        tail -12 "$WORK_DIR/result-gb${ver}.txt" 2>/dev/null | sed 's/^/    /'
+        echo "  ──────────────────────────────────────────────────────────"
+        if [ -n "$url" ]; then
+            _yellow "  但结果已上传成功，继续读取分数"
+        elif [ -n "$scores" ]; then
+            _yellow "  未成功上传（可能无 IPv4 出口），但已取得本地分数"
+        else
+            KEEP_DIR=1
+            _red "  没有拿到分数或结果链接，按失败处理"
+            _show_fail_hint "$WORK_DIR/result-gb${ver}.txt" "$ver" "$bench_rc"
+            return 1
+        fi
+    fi
+    t1=$(date +%s); dur=$((t1 - t0))
+
     if [ -z "$scores" ] && [ -n "$url" ]; then
-        _gray "  程序未输出分数，改从在线页面读取…"
+        _gray "  程序未直接打印分数，改从在线页面读取…"
         scores=$(_fetch_online_scores "$url")
     fi
-    single=$(printf '%s' "$scores" | awk '{print $1}')
-    multi=$(printf '%s' "$scores" | awk '{print $2}')
+    read -r single multi <<< "$scores"
     cpu=$(_parse_cpu_name "$WORK_DIR/result-gb${ver}.txt")
+    [ -n "$cpu" ] && CPU_SUMMARY="${cpu} (${threads} 线程)"
+
+    local dur_str title dashes
+    dur_str=$(_fmt_dur "$dur")
+    title="Geekbench ${ver} 结果"
+    dashes=$(_repeat_char "─" $((58 - 4 - $(_disp_width "$title"))))
 
     echo
-    _green "  ┌─ Geekbench ${ver} 结果 ──────────────────────────────────"
-    printf "  │ 单核  %-8s   多核  %s\n" "${single:--}" "${multi:--}"
-    printf "  │ 耗时  %d 分 %d 秒\n" $((dur / 60)) $((dur % 60))
-    [ -n "$url" ] && printf "  │ 在线  %s\n" "$url"
+    _green "  ╭─ ${title} ${dashes}"
+    printf "  │ 单核  %-10s 多核  %s\n" "${single:--}" "${multi:--}"
+    printf "  │ 耗时  %s\n" "$dur_str"
+    [ -n "$cpu" ]   && printf "  │ 硬件  %s (%s 线程)\n" "$cpu" "$threads"
+    [ -n "$url" ]   && printf "  │ 在线  %s\n" "$url"
     [ -n "$claim" ] && printf "  │ 认领  %s\n" "$claim"
     if [ -n "$cpu" ]; then
         k="v${ver}_cpu"
-        printf "  │ 对比  https://browser.geekbench.com/search?k=%s&q=%s\n" "$k" "$(printf '%s' "$cpu" | sed 's/ /%20/g')"
+        printf "  │ 对比  https://browser.geekbench.com/search?k=%s&q=%s\n" "$k" "$(_url_encode "$cpu")"
     fi
-    _green "  └──────────────────────────────────────────────────────────"
+    _green "  ╰─────────────────────────────────────────────────────────"
     if [ -z "$single" ] && [ -n "$url" ]; then
-        _gray "  （本机访问 Geekbench Browser 被拦截，分数点在线链接看）"
+        _gray "  （本机访问 Geekbench Browser 被拦截，分数点在线链接查看）"
     fi
 
-    {
-        echo "[Geekbench ${ver}]  $(date '+%F %T %Z')"
-        echo "  单核 ${single:--}   多核 ${multi:--}   用时 ${dur}s   架构 ${ARCH}"
-        [ -n "$url" ] && echo "  ${url}"
-        echo
-    } >> "$SUMMARY_FILE"
+    printf '%s\t%s\t%s\t%s\t%s\n' \
+        "$ver" "${single:--}" "${multi:--}" "$dur_str" "${url:--}" >> "$SUMMARY_FILE"
 
     if [ "$KEEP_FILES" = 0 ]; then
         rm -rf "${WORK_DIR:?}/$folder"
@@ -763,32 +1018,42 @@ _do_one() {
 
 ##### 清理 #####
 _cleanup() {
-    if [ -n "$SWAP_ADDED" ]; then
-        swapoff "$WORK_DIR/swapfile" 2>/dev/null
-        rm -f "$WORK_DIR/swapfile"
+    _drop_temp_swap
+    if [ -n "$CLEANUP_SCORE_DIR" ] && [ -d "$CLEANUP_SCORE_DIR" ]; then
+        rm -rf "${CLEANUP_SCORE_DIR:?}"
     fi
-    [ -n "${LC_ALL:-}" ] && unset LC_ALL
     if [ "$KEEP_FILES" = 0 ] && [ "$KEEP_DIR" = 0 ] && [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
         rm -rf "${WORK_DIR:?}"
     fi
+}
+
+##### 清理工作目录中的临时残留（保留已下载压缩包供 -k 缓存复用）#####
+_prep_workdir() {
+    mkdir -p "$WORK_DIR" || { _red "无法创建工作目录 $WORK_DIR"; exit 1; }
+    rm -rf "${WORK_DIR:?}"/.probe.* "$WORK_DIR"/.src-order.* \
+           "$WORK_DIR/.summary.txt" "$WORK_DIR/.page.html" \
+           "$WORK_DIR"/result-gb*.txt
 }
 
 ##### 主流程 #####
 _main() {
     _parse_args "$@"
 
-    _have curl && _load_versions
-
     if [ -n "$SCORE_URL" ]; then
-        mkdir -p "$WORK_DIR" || exit 1
-        clear 2>/dev/null || true
+        _have curl || { _red "缺少 curl 命令，请先安装"; exit 1; }
+        _have awk  || { _red "缺少 awk 命令，请先安装"; exit 1; }
+        _have sed  || { _red "缺少 sed 命令，请先安装"; exit 1; }
+        CLEANUP_SCORE_DIR=$(mktemp -d) || exit 1
         _banner
-        _blue "读取在线分数：$SCORE_URL"
-        local sc ver
-        sc=$(_fetch_online_scores "$SCORE_URL")
-        ver=$(printf '%s' "$SCORE_URL" | sed -n 's#.*/v\([0-9]\+\)/cpu/.*#\1#p')
-        if [ -n "$sc" ]; then
-            printf '\n  Geekbench %s   单核 %s   多核 %s\n\n' "${ver:-?}" "${sc%% *}" "${sc##* }"
+        _blue "  读取在线分数：${SCORE_URL}"
+        local sc ver single multi
+        sc=$(_fetch_online_scores "$SCORE_URL" "$CLEANUP_SCORE_DIR")
+        ver=$(printf '%s' "$SCORE_URL" | sed -nE 's#.*/v([0-9]+)/cpu/.*#\1#p')
+        read -r single multi <<< "$sc"
+        if [ -n "$single" ] && [ -n "$multi" ]; then
+            echo
+            _green "  Geekbench ${ver:-?}   单核 ${single}   多核 ${multi}"
+            echo
             exit 0
         fi
         _red "  取不到：本机访问 Geekbench Browser 被拦，文本镜像也不通"
@@ -797,41 +1062,64 @@ _main() {
         exit 1
     fi
 
-    clear 2>/dev/null || true
     _banner
-
-    _check_priv
+    _init_priv
+    _check_os
     _ensure_deps
     _check_arch
+
+    _gray "  正在检查版本表…"
+    if _have curl; then
+        _load_versions || true
+    fi
+    _blue "  版本表：${VERSIONS_SRC}（GB5 ${GB5_VER} / GB6 ${GB6_VER} / GB7 ${GB7_VER}）"
+
     _pick_versions
     _validate_versions
 
-    _blue "版本：$(printf '%s' "$SELECTED_VERS" | tr ' ' ',' | sed 's/,$//')    版本表：${VERSIONS_SRC}"
+    _blue "  测试版本：$(printf '%s' "$SELECTED_VERS" | tr ' ' ',')"
     if [ "$DIRECT_ONLY" = 1 ]; then
-        _blue "下载源：仅直连（官方 CDN / GitHub）"
+        _blue "  下载源：仅直连（官方 CDN / GitHub）"
     else
-        _blue "下载源：官方 CDN + GitHub + 5 个公开加速站，测速后自动排序"
+        _blue "  下载源：官方 CDN + GitHub + 4 个公开加速站（测速排序）"
     fi
 
-    rm -rf "${WORK_DIR:?}"
-    mkdir -p "$WORK_DIR" || { _red "无法创建工作目录 $WORK_DIR"; exit 1; }
-
-    if [ -z "${LC_ALL:-}" ] && locale -a 2>/dev/null | grep -qx "C"; then export LC_ALL=C; fi
+    _prep_workdir
 
     SUMMARY_FILE="$WORK_DIR/.summary.txt"
     : > "$SUMMARY_FILE"
 
-    local v
+    local v ok_count=0
     for v in $SELECTED_VERS; do
-        if _do_one "$v"; then RUN_OK="$RUN_OK $v"; else RUN_FAIL="$RUN_FAIL $v"; fi
+        if _do_one "$v"; then
+            RUN_OK="$RUN_OK $v"
+            ok_count=$((ok_count + 1))
+        else
+            RUN_FAIL="$RUN_FAIL $v"
+        fi
     done
 
     echo
-    _blue "════════════════════ 汇总 ════════════════════"
-    [ -s "$SUMMARY_FILE" ] && cat "$SUMMARY_FILE"
-    [ -n "$RUN_FAIL" ] && _red "  失败版本：$(printf '%s' "$RUN_FAIL" | sed 's/^ *//; s/ *$//; s/ /,/g')"
+    if [ "$ok_count" -ge 2 ] || [ -n "$RUN_FAIL" ]; then
+        _blue "══════════════════════════ 汇总对比 ══════════════════════════"
+        [ -n "$CPU_SUMMARY" ] && _gray "  设备：${CPU_SUMMARY} | 架构：${ARCH}"
+        if [ -s "$SUMMARY_FILE" ]; then
+            echo
+            printf "  %s %s %s %s %s\n" \
+                "$(_pad_right "版本" 6)" "$(_pad_right "单核" 10)" "$(_pad_right "多核" 10)" "$(_pad_right "耗时" 13)" "在线链接"
+            printf "  %s %s %s %s %s\n" \
+                "$(_pad_right "----" 6)" "$(_pad_right "--------" 10)" "$(_pad_right "--------" 10)" "$(_pad_right "-----------" 13)" "----------------------------"
+            while IFS=$'\t' read -r sv ss sm sd su; do
+                printf "  %s %s %s %s %s\n" \
+                    "$(_pad_right "GB${sv}" 6)" "$(_pad_right "$ss" 10)" "$(_pad_right "$sm" 10)" "$(_pad_right "$sd" 13)" "$su"
+            done < "$SUMMARY_FILE"
+        fi
+        [ -n "$RUN_FAIL" ] && { echo; _red "  失败版本：$(printf '%s' "$RUN_FAIL" | sed 's/^ *//; s/ *$//; s/ /,/g')"; }
+        echo
+    fi
+
     if [ "$KEEP_FILES" = 1 ] && [ -d "$WORK_DIR" ]; then
-        _gray "  已保留临时文件：$WORK_DIR"
+        _gray "  已保留缓存文件：$WORK_DIR（下次运行将自动校验复用）"
     elif [ "$KEEP_DIR" = 1 ] && [ -d "$WORK_DIR" ]; then
         _gray "  测试失败，现场已保留：$WORK_DIR（含 result-gb*.txt）"
     else

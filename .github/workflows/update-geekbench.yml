@@ -19,6 +19,8 @@ jobs:
   update:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    env:
+      CACHE_DIR: ${{ runner.temp }}/gb-cache
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
@@ -39,8 +41,11 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add versions.tsv
-          git commit -m "chore: 自动更新 Geekbench 版本表 ($(date -u +%F))"
-          git push
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: 自动更新 Geekbench 版本表 ($(date -u +%F))"
+            git pull --rebase
+            git push
+          fi
 
       - name: 输出结果
         run: |
