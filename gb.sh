@@ -33,7 +33,6 @@ ACCELERATORS="
 https://gh-proxy.com
 https://gh-proxy.org
 https://ghfast.top
-https://ghproxy.net
 "
 
 # ---- 版本号（升级版本时：这里 + _gb_meta 里的大小/SHA-256 一起改）----
@@ -1081,7 +1080,7 @@ _main() {
     if [ "$DIRECT_ONLY" = 1 ]; then
         _blue "  下载源：仅直连（官方 CDN / GitHub）"
     else
-        _blue "  下载源：官方 CDN + GitHub + 4 个公开加速站（测速排序）"
+        _blue "  下载源：官方 CDN + GitHub + 3 个公开加速站（测速排序）"
     fi
 
     _prep_workdir
