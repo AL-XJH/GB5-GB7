@@ -5,7 +5,8 @@
 ```bash
 # 国内 / 通用（通过加速站）
 bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/AL-XJH/GB5-GB7/main/gb.sh)
-
+```
+```bash
 # 海外服务器直连
 bash <(curl -sL https://raw.githubusercontent.com/AL-XJH/GB5-GB7/main/gb.sh)
 ```
